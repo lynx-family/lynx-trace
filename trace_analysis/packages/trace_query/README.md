@@ -74,6 +74,9 @@ node dist/cli/index.js long-tasks --track 6 --duration 16 --path "/path/to/trace
 | `descendants` | Query descendant slices |
 | `flow` | Query flow events |
 | `metadata` | Query trace metadata |
+| `page-metadata` | Merge nonempty Gecko fields across repeated events per page instance, report missing/conflicting fields and list distinct complete tuples without network acquisition |
+| `memory-paths` | Allocate one run directory with optional `--workspace <dir>` and resolve the final `--output <dir-or-html>` independently; with workspace alone the entry is `<workspace>/report.html` |
+| `lynx-core-map` | Compose a new map for unchanged core JS, verifying any intermediate JS and TypeScript bytes |
 | `lynxview` | Query LynxView instances |
 | `pipeline` | Query pipeline IDs |
 | `pipeline-overview` | Query pipeline overview events |
@@ -82,7 +85,10 @@ node dist/cli/index.js long-tasks --track 6 --duration 16 --path "/path/to/trace
 | `long-tasks` | Query long tasks on a track |
 | `sql` | Execute raw SQL query |
 
-All commands require `-p, --path <path>` to specify the trace file (URL or local path).
+Trace queries take `-p, --path <path>` for the trace file (URL or local path).
+Use `frontend-prepare` with original maps to inspect multiple build stages in the report and heap analyzer. `lynx-core-map --script <js> --core-dir <dir> --output <map>` remains available for consumers that explicitly need a flattened map.
+
+`frontend-prepare` also verifies [allowlisted npm sources](../../docs/references/frontend-sources.md#allowlisted-lynx-npm-packages) for `@lynx-js/react`, `@byted-lynx/react` and `@hongzhiyuan/preact`. Use `--npm-registry <https-url>` to select the registry, or `--no-npm-sources` to skip acquisition. Manifest revalidation is offline.
 
 ## Query Methods
 

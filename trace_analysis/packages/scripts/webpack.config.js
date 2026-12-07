@@ -26,6 +26,12 @@ module.exports = {
   ],
   resolve: {
     extensions: ['.js'],
+    // Only the allowlist uses YAML. Ship the publisher's compact parser in the offline CLI.
+    alias: {
+      'js-yaml$': path.join(path.dirname(require.resolve('js-yaml/package.json', {
+        paths: [path.resolve(__dirname, '../trace_query')],
+      })), 'dist/js-yaml.min.js'),
+    },
   },
   optimization: {
     minimize: false,
