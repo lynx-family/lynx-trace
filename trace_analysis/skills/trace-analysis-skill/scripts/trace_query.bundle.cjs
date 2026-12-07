@@ -1,10 +1,10 @@
 /******/ (() => { // webpackBootstrap
-/******/ 	"use strict";
 /******/ 	var __webpack_modules__ = ({
 
 /***/ 4242
 (__unused_webpack_module, exports, __webpack_require__) {
 
+"use strict";
 
 // Copyright 2026 The Lynx Authors. All rights reserved.
 // Licensed under the Apache License Version 2.0 that can be found in the
@@ -43,9 +43,14 @@ var __importStar = (this && this.__importStar) || (function () {
     };
 })();
 Object.defineProperty(exports, "__esModule", ({ value: true }));
+const fs = __importStar(__webpack_require__(9896));
 const os = __importStar(__webpack_require__(857));
 const path = __importStar(__webpack_require__(6928));
+const node_crypto_1 = __webpack_require__(7598);
+const node_child_process_1 = __webpack_require__(1421);
 const commander_1 = __webpack_require__(3045);
+const analysis_run_1 = __webpack_require__(7247);
+const frontend_coverage_1 = __webpack_require__(6404);
 const query_aggregate_1 = __webpack_require__(8536);
 const query_ancestors_1 = __webpack_require__(4473);
 const query_by_id_1 = __webpack_require__(880);
@@ -59,11 +64,19 @@ const query_lynxviews_1 = __webpack_require__(3438);
 const query_memory_analysis_1 = __webpack_require__(1625);
 const query_memory_snapshot_1 = __webpack_require__(1919);
 const query_metrics_1 = __webpack_require__(2926);
+const query_page_metadata_1 = __webpack_require__(8962);
 const query_pipeline_ids_1 = __webpack_require__(7100);
 const query_pipeline_overview_events_1 = __webpack_require__(9263);
 const query_threads_1 = __webpack_require__(6778);
 const query_trace_metadata_1 = __webpack_require__(2220);
-const memory_analysis_report_1 = __webpack_require__(6422);
+const frontend_sources_1 = __webpack_require__(8078);
+const lynx_core_map_1 = __webpack_require__(9423);
+const lynx_build_platform_1 = __webpack_require__(2095);
+const npm_source_packages_1 = __webpack_require__(3946);
+const lynx_source_selection_1 = __webpack_require__(8801);
+const memory_analysis_artifacts_1 = __webpack_require__(7021);
+const memory_residual_analysis_1 = __webpack_require__(6377);
+const source_preparation_1 = __webpack_require__(552);
 const convert_trace_event_style_1 = __webpack_require__(9969);
 const trace_query_1 = __webpack_require__(2219);
 function tryRequireHooks() {
@@ -89,11 +102,17 @@ async function withTraceQuery(tracePath, action) {
     }
 }
 function requireOption(value, name) {
-    if (!value) {
-        console.error(`Error: --${name} is required`);
-        process.exit(1);
-    }
+    if (!value)
+        throw new Error(`--${name} is required`);
     return value;
+}
+/** Resolve user input once, before any clone or build changes the working directory. */
+function analysisPath(input) {
+    if (!input.trim())
+        throw new Error('Expected a non-empty path.');
+    if (input === '~')
+        return os.homedir();
+    return path.resolve(input.startsWith('~/') ? path.join(os.homedir(), input.slice(2)) : input);
 }
 function parseNumber(value, defaultValue) {
     if (!value)
@@ -145,8 +164,308 @@ function wrapCommandAction(commandName, action) {
     };
 }
 async function main() {
+    const commandStartedAt = (0, analysis_run_1.wallTime)();
     const program = new commander_1.Command();
     program.version('0.0.1').description('Trace Query CLI Tool');
+    program.option('--frontend-manifest <path>', 'Prepared frontend artifact manifest; required when frontend projects were supplied');
+    program.option('--lynx-manifest <path>', 'Prepared Lynx runtime build manifest with verified revision provenance');
+    program.option('--source-preparation <path>', 'Source preparation and explicit user-decision ledger (version 1)');
+    program.option('--analysis-run <path>', 'Timing record returned by memory-paths (or LYNX_ANALYSIS_RUN)');
+    let frontend;
+    let lynx;
+    let sourcePreparation;
+    let timing;
+    let activeStep;
+    let reportInput;
+    const endStep = (status = 'ok') => {
+        if (activeStep)
+            timing.end(activeStep, status);
+        activeStep = undefined;
+    };
+    const stage = (label, at) => {
+        endStep();
+        activeStep = timing?.start(label, at);
+    };
+    program.hook('preAction', (_command, action) => {
+        const name = action.name(), opts = action.opts();
+        if (name === 'memory-report')
+            reportInput = JSON.parse(fs.readFileSync(opts['data'], 'utf8'));
+        // A portable replay is never a new measurement, even with a stale environment variable.
+        if (name !== 'memory-paths' &&
+            (!reportInput || (reportInput.analysisRun && !reportInput.analysisRun.completedAt))) {
+            let file = program.opts()['analysisRun'] || process.env['LYNX_ANALYSIS_RUN'];
+            if (!file && (name === 'memory-analysis' || name === 'memory-report')) {
+                const directory = name === 'memory-report'
+                    ? path.dirname(path.resolve(opts['data']))
+                    : (0, memory_analysis_artifacts_1.memoryReportPaths)(opts['output']).directory;
+                const work = path.dirname(directory), sidecar = path.join(work, 'analysis-run.json');
+                if (path.basename(directory) === 'preliminary' &&
+                    path.basename(work).startsWith('.lynx-trace-work-') &&
+                    fs.existsSync(sidecar))
+                    file = sidecar;
+            }
+            if (file)
+                timing = new analysis_run_1.AnalysisTiming(path.resolve(file), reportInput?.analysisRun);
+            if (name !== 'memory-step')
+                stage(name === 'memory-analysis'
+                    ? 'memory-analysis · 加载 Trace'
+                    : name === 'memory-report'
+                        ? 'memory-report · 读取分析数据并核对源码准备'
+                        : name, commandStartedAt);
+        }
+        if (name === 'memory-step')
+            return;
+        if (['memory-paths', 'lynx-source-version', 'lynx-build-check', 'lynx-core-map', 'page-metadata'].includes(action.name()))
+            return;
+        const manifest = program.opts()['frontendManifest'];
+        if (manifest && !action.name().startsWith('frontend-')) {
+            // This runs before hooks, Trace downloads or processor initialization.
+            frontend = (0, frontend_sources_1.readFrontend)(manifest);
+            if (frontend.projects.some((project) => project.lynx))
+                throw new Error('Pass runtime projects separately with --lynx-manifest.');
+        }
+        const runtime = program.opts()['lynxManifest'];
+        if (runtime && !action.name().startsWith('frontend-')) {
+            lynx = (0, frontend_sources_1.readLynxSources)(runtime);
+        }
+        if (['memory-analysis', 'memory-snapshot', 'memory-report'].includes(action.name())) {
+            const ledger = program.opts()['sourcePreparation'];
+            if (ledger)
+                sourcePreparation = JSON.parse(fs.readFileSync(ledger, 'utf8'));
+            if (action.name() !== 'memory-report') {
+                // Fail before hooks, downloads, Trace queries, extraction or report side effects.
+                sourcePreparation = (0, source_preparation_1.checkSourcePreparation)(sourcePreparation, 'analysis', { frontend, lynx });
+            }
+        }
+    });
+    program
+        .command('memory-paths')
+        .description('Allocate a fresh work directory and resolve the final report destination for one analysis')
+        .option('--workspace <dir>', 'Parent directory for clones, builds and temporary files')
+        .option('-o, --output <path>', 'Final report directory or HTML file (default: workspace, else memory-analysis-report)')
+        .action((options) => {
+        const workspace = options.workspace === undefined ? undefined : analysisPath(options.workspace);
+        if (workspace)
+            fs.mkdirSync(workspace, { recursive: true });
+        const output = options.output === undefined
+            ? (workspace ?? path.resolve('memory-analysis-report'))
+            : analysisPath(options.output);
+        const target = fs.statSync(output, { throwIfNoEntry: false });
+        if (target && !target.isDirectory() && !/\.html?$/i.test(output)) {
+            throw new Error(`Report destination is a file, not a directory or HTML entry: ${output}`);
+        }
+        const { directory, reportPath } = (0, memory_analysis_artifacts_1.memoryReportPaths)(target?.isDirectory() ? path.join(output, 'report.html') : output);
+        const workDir = fs.mkdtempSync(path.join(workspace ?? os.tmpdir(), '.lynx-trace-work-'));
+        const tempDir = path.join(workDir, 'tmp');
+        fs.mkdirSync(tempDir);
+        const analysisRunPath = path.join(workDir, 'analysis-run.json');
+        fs.writeFileSync(analysisRunPath, JSON.stringify({ ...(0, analysis_run_1.startAnalysis)(commandStartedAt), runId: (0, node_crypto_1.randomUUID)() }), {
+            flag: 'wx',
+        });
+        const clock = new analysis_run_1.AnalysisTiming(analysisRunPath);
+        clock.end(clock.start('memory-paths · 初始化工作目录', commandStartedAt), 'ok');
+        console.log(JSON.stringify({ workDir, tempDir, analysisRunPath, reportDirectory: directory, reportPath }, null, 2));
+    });
+    program
+        .command('memory-step <operation> <label-or-id> [args...]')
+        .description('Time an external command (run LABEL -- executable args...), start LABEL, end ID [ok|failed], or skip LABEL')
+        .action((operation, label, args) => {
+        if (!timing)
+            throw new Error('memory-step needs --analysis-run or LYNX_ANALYSIS_RUN from memory-paths');
+        if (operation === 'run' && args.length) {
+            const id = timing.start(label);
+            const child = (0, node_child_process_1.spawnSync)(args[0], args.slice(1), { stdio: 'inherit' });
+            timing.end(id, !child.error && child.status === 0 ? 'ok' : 'failed');
+            if (child.error)
+                throw child.error;
+            process.exitCode = child.status ?? (child.signal ? 128 + os.constants.signals[child.signal] : 1);
+        }
+        else if (operation === 'start' && !args.length)
+            console.log(timing.start(label));
+        else if (operation === 'skip' && !args.length)
+            timing.start(label, (0, analysis_run_1.wallTime)(), true);
+        else if (operation === 'end' && (args.length === 0 || (args.length === 1 && ['ok', 'failed'].includes(args[0]))))
+            timing.end(label, args[0] === 'failed' ? 'failed' : 'ok');
+        else
+            throw new Error('Use memory-step run LABEL -- command ..., start LABEL, end ID [ok|failed], or skip LABEL');
+    });
+    program
+        .command('lynx-source-version')
+        .description('Select an explicit Lynx revision or inspect recorded versions before memory analysis')
+        .option('-p, --path <path>', 'Trace for capture-platform evidence; also query recorded versions without an explicit revision')
+        .option('--lynx-version <version>', 'User-selected Lynx version; A_<version> is an internal tag hint to verify')
+        .option('--lynx-version-ref <ref>', 'Verified version tag/ref in the selected internal or OSS repository')
+        .option('--lynx-commit <commit>', 'User-selected Lynx commit')
+        .option('--lynx-branch <branch>', 'User-selected Lynx branch')
+        .option('-o, --output <path>', 'Optional version-selection JSON')
+        .action(async (options) => {
+        const selection = (0, lynx_source_selection_1.requestedLynxSource)(options);
+        const trace = options.path || !selection
+            ? await withTraceQuery(requireOption(options.path, 'path'), async (tq) => ({
+                capture: await (0, lynx_build_platform_1.readCapturePlatform)(tq),
+                candidates: selection ? undefined : await (0, lynx_source_selection_1.queryLynxEngineVersions)(tq),
+            }))
+            : undefined;
+        const candidates = trace?.candidates;
+        const result = {
+            ...(trace && { capture: trace.capture }),
+            repositories: lynx_source_selection_1.LYNX_SOURCE_REPOSITORIES,
+            repositorySelection: 'Preserve an explicit URL/local path. Otherwise query Git remotes without asking the user: probe internal with git ls-remote <url> HEAD; accessible internal always selects internal. Only if internal is inaccessible, probe OSS. Record probe results and verify the requested revision in the selected repository; a missing internal ref never permits OSS fallback. This command does not run Git probes.',
+            versionRefGuidance: 'For an explicit user version or an eligible Trace candidate, form A_<version> and query the exact tag plus its peeled ref in the selected remote. Trace versions below 4.5.0 are invalid even if their tags exist: treat them as missing tags and request source/revision input. Verify any different OSS version-to-tag mapping from remote evidence. ls-remote does not enumerate every commit: verify a supplied commit with a depth-one fetch into a new empty checkout and rev-parse FETCH_HEAD^{commit}. Record the full commit and logs; do not inspect local repositories or caches.',
+            ...(selection
+                ? { source: 'user', selection, requiresConsent: false }
+                : {
+                    source: 'trace',
+                    minimumTraceVersion: lynx_source_selection_1.MINIMUM_TRACE_LYNX_VERSION,
+                    candidates,
+                    requiresConsent: false,
+                    nextStep: candidates?.some((candidate) => candidate.status === 'candidate')
+                        ? 'Only status=candidate versions may proceed to remote tag verification and automatic builds. Resolve versions for the requested process/page scope; never substitute a valid version for another scope with invalid metadata. Invalid versions follow missing-tag recovery even if their tags exist. Ask for source/revision when no unique usable tag can be resolved; validate JS/maps against snapshots later.'
+                        : 'No eligible Trace version. Treat invalid or below-minimum versions as missing tags even if the remote tags exist; memory analysis support starts at Lynx 4.5.0. Ask for Lynx source/revision input and keep preparation pending until usable input or an explicit opt-out/abort is received.',
+                }),
+        };
+        if (options.output) {
+            fs.mkdirSync(path.dirname(path.resolve(options.output)), { recursive: true });
+            fs.writeFileSync(options.output, JSON.stringify(result, null, 2));
+        }
+        console.log(JSON.stringify(result, null, 2));
+    });
+    program
+        .command('lynx-build-check')
+        .description('Validate the SDK target, then optionally execute the checked build command in the checkout')
+        .requiredOption('--source <path>', 'lynx-source-version JSON from the current Trace')
+        .requiredOption('--checkout <dir>', 'Selected SDK repository root')
+        .option('--platform <target>', 'Planned target (required for check-only; must agree with any build arguments)')
+        .requiredOption('-o, --output <path>', 'Write the checked build proof for frontend-prepare')
+        .option('--sdk-rule <path:line>', 'Committed capture-platform SDK consumer invoking a differently named target')
+        .option('--capture-platform <name>', 'Recording platform explicitly identified by the user when the Trace is inconclusive')
+        .option('--user-statement <text>', 'Verbatim capture-device evidence supplied by the user')
+        .argument('[build...]', 'After --, the SDK wrapper and its actual --platform or build:<target> arguments')
+        .action((build, opts) => {
+        if (!!opts.capturePlatform !== !!opts.userStatement)
+            throw new Error('Supply --capture-platform and --user-statement together.');
+        const targets = build.flatMap((arg, i) => arg === '--platform' || arg === '-p'
+            ? [build[i + 1]]
+            : /^(?:--platform=|build:)/.test(arg)
+                ? [arg.replace(/^(?:--platform=|build:)/, '')]
+                : []);
+        if (build.length && (targets.length !== 1 || !targets[0] || (opts.platform && targets[0] !== opts.platform)))
+            throw new Error('Lynx build platform blocked: the actual SDK command must specify one unambiguous target matching the plan.');
+        const root = analysisPath(opts.checkout);
+        const proof = (0, lynx_build_platform_1.prepareBuildPlatform)(JSON.parse(fs.readFileSync(opts.source, 'utf8')).capture, requireOption(targets[0] ?? opts.platform, 'platform'), root, opts.sdkRule, opts.capturePlatform ? { platform: opts.capturePlatform, statement: opts.userStatement } : undefined);
+        if (build.length) {
+            const run = (0, node_child_process_1.spawnSync)(build[0], build.slice(1), { cwd: root, stdio: 'inherit' });
+            if (run.error)
+                throw run.error;
+            if (run.status !== 0)
+                throw new Error(`Lynx SDK build failed: ${run.signal ?? run.status}`);
+        }
+        fs.mkdirSync(path.dirname(path.resolve(opts.output)), { recursive: true });
+        fs.writeFileSync(opts.output, JSON.stringify(proof, null, 2));
+        console.log(proof.target);
+    });
+    program
+        .command('page-metadata')
+        .description('Inventory LynxPageMetadata events and exact Gecko resource tuples without fetching artifacts')
+        .requiredOption('-p, --path <path>', 'Local Trace or Trace URL')
+        .option('--gecko-channel <channel>', 'Explicit resource channel (supply all three fields)')
+        .option('--gecko-bundle <bundle>', 'Explicit resource bundle')
+        .option('--res-version <version>', 'Exact resource version as text')
+        .option('--instance-id <id>', 'Optional page association for the explicit tuple; does not filter the Trace')
+        .option('-o, --output <path>', 'Write the inventory as JSON')
+        .option('--gecko-ledger <path>', 'Create a new pending acquisition ledger with the original worklist keys and scopes')
+        .action(async (opts) => {
+        const tuple = [opts.geckoChannel, opts.geckoBundle, opts.resVersion];
+        const explicit = tuple.some((v) => v !== undefined) || opts.instanceId !== undefined;
+        if (explicit && !tuple.every((v) => v?.trim()))
+            throw new Error('Supply gecko-channel, gecko-bundle and res-version together.');
+        const result = await withTraceQuery(opts.path, (tq) => (0, query_page_metadata_1.queryPageMetadata)(tq, explicit
+            ? {
+                gecko_channel: opts.geckoChannel.trim(),
+                gecko_bundle: opts.geckoBundle.trim(),
+                res_version: opts.resVersion.trim(),
+                instance_id: opts.instanceId,
+            }
+            : undefined));
+        const json = JSON.stringify(result, null, 2);
+        if (opts.geckoLedger) {
+            const file = path.resolve(opts.geckoLedger);
+            if (opts.output && file === path.resolve(opts.output))
+                throw new Error('Use separate paths for the metadata inventory and the Gecko ledger.');
+            fs.mkdirSync(path.dirname(file), { recursive: true });
+            const resources = result.resources.map(({ gecko_channel, gecko_bundle, res_version, instances }) => ({
+                gecko_channel,
+                gecko_bundle,
+                res_version,
+                instances,
+                state: 'pending',
+            }));
+            fs.writeFileSync(file, JSON.stringify({ resources }, null, 2), { flag: 'wx' });
+        }
+        if (opts.output) {
+            fs.mkdirSync(path.dirname(path.resolve(opts.output)), { recursive: true });
+            fs.writeFileSync(opts.output, json);
+        }
+        console.log(json);
+    });
+    program
+        .command('lynx-core-map')
+        .description('Compose a Lynx core bundle map with byte-verified TypeScript compiler maps')
+        .requiredOption('--script <path>', 'Unchanged Lynx core prod or dev JS')
+        .requiredOption('--core-dir <dir>', 'Lynx core package directory containing dist/ and src/')
+        .option('--input-map <path>', 'Original bundle map; defaults to the inline map or <script>.map')
+        .requiredOption('-o, --output <path>', 'New external map; verification evidence is printed as JSON')
+        .action((options) => {
+        const result = (0, lynx_core_map_1.composeLynxCoreMap)(analysisPath(options.script), analysisPath(options.coreDir), analysisPath(options.output), options.inputMap === undefined ? undefined : analysisPath(options.inputMap));
+        console.log(JSON.stringify(result, null, 2));
+    });
+    program
+        .command('frontend-prepare')
+        .description('Validate frontend or runtime outputs and write a manifest ready for analysis')
+        .requiredOption('--config <path>', 'Frontend projects JSON (version 1)')
+        .requiredOption('-o, --output <path>', 'Prepared manifest JSON')
+        .option('--lynx-build-proof <path>', 'Attach checked Trace/SDK platform evidence to runtime projects')
+        .option('--npm-registry <url>', 'Registry for allowlisted dependency sources (default: configured npm registry)')
+        .option('--no-npm-sources', 'Prepare only supplied projects without acquiring npm sources')
+        .action((options) => {
+        const ledger = program.opts()['sourcePreparation'];
+        const config = JSON.parse(fs.readFileSync(options.config, 'utf8'));
+        if (options.lynxBuildProof) {
+            const proof = JSON.parse(fs.readFileSync(options.lynxBuildProof, 'utf8'));
+            for (const project of config.projects)
+                if (project.lynx)
+                    project.lynx.buildPlatform = proof;
+        }
+        const manifest = (0, frontend_sources_1.prepareFrontend)(config, path.dirname(path.resolve(options.config)), ledger ? JSON.parse(fs.readFileSync(ledger, 'utf8')).gecko : undefined, options.npmSources
+            ? new npm_source_packages_1.CoreNpmSources(path.dirname(path.resolve(options.output)), options.npmRegistry)
+            : undefined);
+        fs.mkdirSync(path.dirname(path.resolve(options.output)), { recursive: true });
+        fs.writeFileSync(options.output, JSON.stringify(manifest, null, 2));
+        console.log(JSON.stringify(manifest, null, 2));
+    });
+    program
+        .command('frontend-check-snapshots')
+        .description('Preflight every applicable viewer capture and runtime URL using the selected heap analyzer')
+        .requiredOption('--data <path>', 'Preliminary analysis.json and its packaged heaps')
+        .requiredOption('--manifest <path>', 'Prepared frontend manifest with scoped artifacts')
+        .requiredOption('--analyzer <dir>', 'Selected js-memory-analyzer Skill directory')
+        .requiredOption('-o, --output <dir>', 'New directory for individual receipts, coverage.json and frontend-manifest.json')
+        .action((opts) => {
+        const ledger = program.opts()['sourcePreparation'];
+        if (!ledger)
+            throw new Error('Pass the current --source-preparation ledger including Gecko associations.');
+        const summary = (0, frontend_coverage_1.checkAllFrontendSnapshots)(analysisPath(opts.data), (0, frontend_sources_1.readFrontend)(analysisPath(opts.manifest)), analysisPath(opts.analyzer), analysisPath(opts.output), JSON.parse(fs.readFileSync(analysisPath(ledger), 'utf8')), timing);
+        console.log(JSON.stringify(summary, null, 2));
+    });
+    program
+        .command('frontend-confirm')
+        .description('Optionally record an explicit artifact approval for compatibility; not required for analysis')
+        .requiredOption('--manifest <path>', 'Prepared manifest JSON')
+        .requiredOption('--digest <sha256>', 'Digest of the artifact list shown to the user')
+        .requiredOption('--statement <text>', 'The user statement approving the artifact paths')
+        .action((options) => {
+        console.log(JSON.stringify((0, frontend_sources_1.confirmFrontend)(options.manifest, options.digest, options.statement), null, 2));
+    });
     program
         .command('id')
         .description('Execute trace query by slice ID')
@@ -325,17 +644,22 @@ async function main() {
     }));
     program
         .command('memory-analysis')
-        .description('Analyze Lynx memory data and generate a self-contained HTML report')
+        .description('Analyze Lynx memory and generate a portable report directory with the source Trace')
         .option('-p, --path <path>', 'Trace file path (can be URL or local file)')
         .option('--url <url>', 'Only select pages whose URL contains this value')
         .option('--instance-id <id>', 'Only select this Lynx page instance ID')
         .option('--scenario <scenario>', 'Analysis scenario: default or scroll', 'default')
         .option('-s, --start <start>', 'Scroll scenario start timestamp in ms')
         .option('-e, --end <end>', 'Scroll scenario end timestamp in ms')
-        .option('-o, --output <output>', 'HTML report output path', 'memory-analysis-report.html')
+        .option('-o, --output <output>', 'Report directory (or explicit HTML entry path)', 'memory-analysis-report')
+        .option('--output-data <path>', 'Additional copy of the full analysis JSON')
+        .option('--residual-dir <path>', 'Directory for all residual snapshots')
         .action(wrapCommandAction('memory-analysis', async (options, tq) => {
         requireOption(options.path, 'path');
+        if (lynx)
+            (0, lynx_build_platform_1.checkBuildTrace)(lynx.projects, await (0, lynx_build_platform_1.readCapturePlatform)(tq));
         const scenario = options.scenario === 'scroll' ? 'scroll' : 'default';
+        stage('memory-analysis · 查询实例、VM 和内存指标');
         const result = await (0, query_memory_analysis_1.queryMemoryAnalysis)(tq, {
             url: options.url,
             instanceId: parseInteger(options.instanceId),
@@ -343,11 +667,31 @@ async function main() {
             startTsMs: parseNumber(options.start),
             endTsMs: parseNumber(options.end),
         });
-        const reportPath = (0, memory_analysis_report_1.generateMemoryAnalysisReport)(result, path.resolve(options.output || 'memory-analysis-report.html'));
+        (0, source_preparation_1.checkGeckoPageAssociations)(sourcePreparation?.gecko?.resources, result.pages);
+        result.sourcePreparation = sourcePreparation;
+        const output = path.resolve(options.output || 'memory-analysis-report');
+        const directory = (0, memory_analysis_artifacts_1.memoryReportPaths)(output).directory;
+        result.analysisRun = timing?.run ?? (0, analysis_run_1.startAnalysis)(commandStartedAt);
+        stage('memory-analysis · 提取残留快照');
+        await (0, memory_residual_analysis_1.prepareMemoryResidualAnalysis)(tq, result, options.residualDir || path.join(directory, 'snapshots'));
+        stage('memory-analysis · 打包初版报告材料');
+        const { reportPath, dataPath } = await (0, memory_analysis_artifacts_1.generateMemoryAnalysisArtifacts)(result, output, {
+            traceQuery: tq,
+            frontend,
+            lynx,
+            timing,
+            beforeRender: () => stage('memory-analysis · 生成初版报告'),
+            endRender: endStep,
+        });
+        if (options.outputData) {
+            (0, memory_analysis_artifacts_1.writeMemoryAnalysisData)(result, options.outputData, directory);
+        }
         console.log('Memory analysis:', JSON.stringify({
             valid: result.valid,
             error: result.error,
             reportPath,
+            directory,
+            dataPath,
             summary: result.summary,
             warnings: result.warnings,
             issues: result.issues,
@@ -359,13 +703,18 @@ async function main() {
                 mtsVmType: page.mtsVmType,
                 btsVmType: page.btsVmType,
                 btsVmName: page.btsVmName,
+                btsSlot: page.btsSlot,
                 sharedBts: page.sharedBts,
+                mtsPool: page.analysis.mtsPool,
+                residualAnalysisId: page.analysis.residualAnalysisId,
             })),
+            mtsPoolGrowthEvents: result.mtsPoolGrowthEvents,
+            residualAnalyses: result.residualAnalyses,
             snapshots: result.snapshots.map((snapshot) => ({
                 vmId: snapshot.vmId,
                 index: snapshot.index,
                 snapshotId: snapshot.snapshotId,
-                willTsMs: snapshot.willTsMs,
+                captureTsMs: snapshot.captureTsMs,
             })),
             sharedBtsVmAnalyses: result.sharedBtsVmAnalyses.map((analysis) => ({
                 vmId: analysis.vmId,
@@ -376,9 +725,57 @@ async function main() {
                 notDestroyedIssue: analysis.notDestroyedIssue,
                 gcAccumulateTrend: analysis.gcAccumulateTrend,
             })),
-            analysableLeakEvents: result.analysableLeakEvents,
         }, null, 2));
     }));
+    program
+        .command('memory-report')
+        .description('Import finalized residual findings and rerender a memory report offline')
+        .requiredOption('--data <path>', 'Full memory-analysis JSON')
+        .option('--residual-results <path>', 'Versioned per-page analyzer result manifest')
+        .option('--analysis-model <name>', 'Exact runtime model completing this analysis; not the offline rendering model')
+        .requiredOption('-o, --output <path>', 'Report directory (or explicit HTML entry path)')
+        .option('-p, --path <path>', 'Source Trace: local path, download URL or online viewer URL; verified against the bundled Trace when present')
+        .option('--output-data <path>', 'Updated full JSON output')
+        .action(async (options) => {
+        const result = reportInput;
+        if (result.schemaVersion !== 4)
+            throw new Error('Expected memory analysis schemaVersion 4');
+        sourcePreparation = (0, source_preparation_1.checkSourcePreparation)(sourcePreparation || result.sourcePreparation, 'report', { frontend, lynx }, result);
+        (0, source_preparation_1.discardOptedOutSources)(result, sourcePreparation);
+        result.sourcePreparation = sourcePreparation;
+        if (!result.artifacts && options.path) {
+            await withTraceQuery(options.path, async (tq) => {
+                const [bounds] = await tq.query('SELECT start_ts, end_ts FROM trace_bounds');
+                if (!bounds ||
+                    Math.abs(Number(bounds['start_ts']) / 1e6 - result.trace.startTsMs) > 0.0001 ||
+                    Math.abs(Number(bounds['end_ts']) / 1e6 - result.trace.endTsMs) > 0.0001) {
+                    throw new Error('Source Trace bounds do not match the legacy analysis.');
+                }
+            });
+        }
+        if (options.residualResults) {
+            stage('memory-report · 校验并导入实例分析结论');
+            const file = path.resolve(options.residualResults);
+            (0, memory_residual_analysis_1.applyMemoryResidualResults)(result, JSON.parse(fs.readFileSync(file, 'utf8')), path.dirname(file));
+        }
+        stage('memory-report · 打包快照、源码和实例报告');
+        const { reportPath, dataPath, directory } = await (0, memory_analysis_artifacts_1.generateMemoryAnalysisArtifacts)(result, requireOption(options.output, 'output'), {
+            tracePath: options.path,
+            baseDirectory: path.dirname(path.resolve(options.data)),
+            residualResultsPath: options.residualResults,
+            finishRun: options.residualResults !== undefined || !result.residualAnalyses.some((r) => r.status === 'pending'),
+            analysisModel: options.analysisModel ?? process.env['LYNX_ANALYSIS_MODEL'],
+            timing,
+            beforeRender: () => stage('memory-report · 生成主报告'),
+            endRender: endStep,
+            frontend,
+            lynx,
+        });
+        if (options.outputData) {
+            (0, memory_analysis_artifacts_1.writeMemoryAnalysisData)(result, options.outputData, directory);
+        }
+        console.log(JSON.stringify({ directory, reportPath, dataPath, summary: result.summary }, null, 2));
+    });
     program
         .command('memory-snapshot')
         .description('Extract a JS heap snapshot embedded in a trace')
@@ -387,13 +784,22 @@ async function main() {
         .option('-o, --output <output>', 'Heap snapshot output path')
         .action(wrapCommandAction('memory-snapshot', async (options, tq) => {
         requireOption(options.path, 'path');
+        if (lynx)
+            (0, lynx_build_platform_1.checkBuildTrace)(lynx.projects, await (0, lynx_build_platform_1.readCapturePlatform)(tq));
         const snapshotId = requireOption(options.snapshotId, 'snapshot-id');
         const safeName = snapshotId.replace(/[^a-zA-Z0-9._-]+/g, '_');
         const output = options.output || path.join(os.tmpdir(), 'lynx-memory-snapshots', `${safeName}.heapsnapshot`);
         const result = await (0, query_memory_snapshot_1.extractMemorySnapshot)(tq, snapshotId, output);
         console.log('Memory snapshot:', JSON.stringify(result, null, 2));
     }));
-    program.parse(process.argv);
+    try {
+        await program.parseAsync(process.argv);
+        endStep();
+    }
+    catch (error) {
+        endStep('failed');
+        throw error;
+    }
 }
 main().catch((error) => {
     console.error('Error:', error);
@@ -403,9 +809,446 @@ main().catch((error) => {
 
 /***/ },
 
+/***/ 2821
+(__unused_webpack_module, exports) {
+
+"use strict";
+
+// Copyright 2026 The Lynx Authors. All rights reserved.
+// Licensed under the Apache License Version 2.0 that can be found in the
+// LICENSE file in the root directory of this source tree.
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.parseGraphicComponent = parseGraphicComponent;
+exports.alignGraphicSeries = alignGraphicSeries;
+exports.createPageGraphicCharts = createPageGraphicCharts;
+exports.queryKryptonCharts = queryKryptonCharts;
+function parseGraphicComponent(json, key) {
+    const raw = JSON.parse(json);
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw))
+        return undefined;
+    const category = typeof raw['category'] === 'string'
+        ? raw['category']
+        : raw['category'] === undefined
+            ? key.replace(/^debug\./, '')
+            : '';
+    if (!/canvas|animax/i.test(category))
+        return undefined;
+    const detail = raw['detail'] && typeof raw['detail'] === 'object' && !Array.isArray(raw['detail'])
+        ? raw['detail']
+        : {};
+    return {
+        category,
+        sizeBytes: raw['sizeBytes'],
+        detail,
+        appId: String(detail['krypton.app_id'] ?? raw['canvasAppId'] ?? 'page'),
+    };
+}
+function measurement(value) {
+    if (typeof value !== 'number' && (typeof value !== 'string' || !/^\d+(?:\.0+)?$/.test(value)))
+        return undefined;
+    const number = Number(value);
+    return Number.isSafeInteger(number) && number >= 0 ? number : undefined;
+}
+function point(tsMs, counterId, rawValues) {
+    const values = rawValues.map(measurement);
+    const first = values[0];
+    const unavailable = values.length === 0
+        ? 'missing'
+        : values.some((v) => v === undefined)
+            ? 'invalid or missing'
+            : values.some((v) => v !== first)
+                ? 'conflicting duplicate reports'
+                : undefined;
+    return { tsMs, sourceTsMs: tsMs, counterId, value: unavailable ? 0 : first, unavailable, rawValues };
+}
+const resources = {
+    canvas_element: { zh: 'Canvas 元素', en: 'Canvas elements' },
+    image_element: { zh: '图像元素', en: 'Image elements' },
+    external_data: { zh: '外部数据', en: 'External data' },
+    webgl_texture: { zh: 'WebGL 纹理', en: 'WebGL textures' },
+    webgl_buffer: { zh: 'WebGL 缓冲区', en: 'WebGL buffers' },
+    webgl_renderbuffer: { zh: 'WebGL 渲染缓冲区', en: 'WebGL renderbuffers' },
+    webgl_generic: { zh: 'WebGL 对象', en: 'WebGL objects' },
+    gl_surface: { zh: 'GL 表面', en: 'GL surfaces' },
+    audio: { zh: '音频', en: 'Audio' },
+    audio_buffer: { zh: '音频缓冲区', en: 'Audio buffers' },
+    audio_sampler: { zh: '音频采样器', en: 'Audio samplers' },
+    audio_node: { zh: '音频节点', en: 'Audio nodes' },
+    video_element: { zh: '视频元素', en: 'Video elements' },
+    video_context: { zh: '视频上下文', en: 'Video contexts' },
+    total: { zh: '对象总数', en: 'Total objects' },
+};
+const globalResources = {
+    Canvas: 'canvas_element',
+    Image: 'image_element',
+    ExternalData: 'external_data',
+    WebGLTexture: 'webgl_texture',
+    WebGLBuffer: 'webgl_buffer',
+    WebGLRenderbuffer: 'webgl_renderbuffer',
+    WebGLObject: 'webgl_generic',
+    TotalSurface: 'gl_surface',
+    TotalObj: 'total',
+};
+function label(name) {
+    const resource = name.startsWith('krypton.')
+        ? name.split('.')[1]
+        : globalResources[name.replace(/^Krypton|Mem$|Cnt$/g, '')];
+    const text = resources[resource ?? ''];
+    return text ? { zh: `${text.zh} · ${name}`, en: `${text.en} · ${name}` } : undefined;
+}
+function colorKey(name) {
+    return name.startsWith('krypton.')
+        ? name.split('.')[1]
+        : (globalResources[name.replace(/^Krypton|Mem$|Cnt$/g, '')] ?? name);
+}
+function summarizeMemory(chart, traceStartMs) {
+    const areas = chart.series.filter((series) => (series.renderMode ?? chart.renderMode) === 'stacked-area');
+    const times = areas[0]?.points.map((p) => p.tsMs) ?? [];
+    let peak = -1;
+    let peakTs = 0;
+    let last = 0;
+    let reportTs = Number.NEGATIVE_INFINITY;
+    let partial = false;
+    for (let i = 0; i < times.length; i += 1) {
+        const points = areas.map((s) => s.points[i]).filter((p) => !!p && !p.unavailable);
+        if (!points.length)
+            continue;
+        const sum = points.reduce((total, p) => total + p.value, 0);
+        if (sum > peak) {
+            peak = sum;
+            peakTs = times[i];
+            partial = points.length !== areas.length || points.some((p) => p.partial);
+        }
+        last = sum;
+        reportTs = Math.max(reportTs, ...points.flatMap((p) => (p.sourceTsMs === undefined ? [] : [p.sourceTsMs])));
+    }
+    if (peak < 0)
+        return;
+    chart.graphics.notes.unshift({
+        zh: `已知分量合计峰值 ${(peak / 1048576).toFixed(2)} MiB（${peak.toLocaleString('en-US')} B），t=${((peakTs - traceStartMs) / 1000).toFixed(3)}s${partial ? '，此时分量覆盖不完整' : ''}；观察末尾保持值 ${(last / 1048576).toFixed(2)} MiB，最近来源上报 ${Number.isFinite(reportTs) ? `t=${((reportTs - traceStartMs) / 1000).toFixed(3)}s` : '未知'}。`,
+        en: `Known-part peak ${(peak / 1048576).toFixed(2)} MiB (${peak.toLocaleString('en-US')} B) at t=${((peakTs - traceStartMs) / 1000).toFixed(3)}s${partial ? ', with partial coverage' : ''}; held value at observation end ${(last / 1048576).toFixed(2)} MiB, latest source report ${Number.isFinite(reportTs) ? `t=${((reportTs - traceStartMs) / 1000).toFixed(3)}s` : 'unknown'}.`,
+    });
+}
+const estimateNote = {
+    zh: '资源统计/估算不可与 PSS 或 VM 内存相加，也不能单独证明泄漏。首报前及缺失字段为未知；有效值保持至下次上报或观察结束。占比基于全部已知分量，不随图例隐藏而变化。',
+    en: 'Resource statistics/estimates are not additive to PSS or VM memory and do not alone establish leaks. Values are unknown before first reporting and at missing fields; valid values are held until the next report or observation end. Percentages use all known parts regardless of hidden legends.',
+};
+/** Align each independent stream by LOCF; never borrow a future observation. */
+function alignGraphicSeries(series, endTsMs) {
+    const times = [...new Set([...series.flatMap((s) => s.points.map((p) => p.tsMs)), endTsMs])].sort((a, b) => a - b);
+    return series.map((s) => {
+        let index = -1;
+        return {
+            ...s,
+            points: times.map((tsMs) => {
+                while (index + 1 < s.points.length && s.points[index + 1].tsMs <= tsMs)
+                    index += 1;
+                const previous = s.points[index];
+                return previous ? { ...previous, tsMs } : { tsMs, value: 0, unavailable: 'not yet reported' };
+            }),
+        };
+    });
+}
+function createPageGraphicCharts(page, rawSamples, traceEndMs, traceStartMs = 0) {
+    const start = page.realCreateTsMs;
+    const end = Math.min(page.shellDestroyTsMs ?? traceEndMs, traceEndMs);
+    const samples = rawSamples.filter((s) => s.tsMs >= start && s.tsMs <= end);
+    const components = samples.flatMap((s) => s.graphics);
+    if (!components.length)
+        return;
+    const canvas = components.filter((c) => /canvas/i.test(c.category));
+    const keys = [...new Set(canvas.flatMap((c) => Object.keys(c.detail)))].sort();
+    const animax = [...new Set(components.filter((c) => !/canvas/i.test(c.category)).map((c) => c.category))].sort();
+    const notes = [estimateNote];
+    if (canvas.length)
+        notes.push({
+            zh: '同页多个 Canvas 共享一个 CanvasApp 时，旧客户端会在 sizeBytes 中重复计入 App 内存，新客户端已修复。图表对每个 CanvasApp 的资源明细只计一次，不使用 sizeBytes，也不按 instanceCount 缩放。krypton.total.estimated_bytes 仅作对照，不计入堆叠。',
+            en: 'When multiple Canvas components on a page share a CanvasApp, older clients count its memory more than once in sizeBytes. Newer clients fix this. The chart counts each resource once per CanvasApp, without using sizeBytes or scaling by instanceCount. krypton.total.estimated_bytes is shown separately from the stack.',
+        });
+    if (animax.length)
+        notes.push({
+            zh: 'AnimaX sizeBytes 已汇总各 Player，仅计一次。其值包含资源估算与固定开销，Player 缓存估算；已核实实现仅在渲染缩放变化时重算，初始零可能尚未估算。',
+            en: 'AnimaX sizeBytes already sums Players and is counted once. It includes resource estimates and fixed overhead. Players cache estimates; the verified implementation recomputes on rendering scale changes. Initial zero may mean not yet estimated.',
+        });
+    notes.push({
+        zh: '页面 counter 可重复携带缓存字段，时间表示上报时刻，不保证重新测量。退出 memory=0 且无明细是 reporter 清理，不能视作资源释放；单次有效上报只显示观察值，不判断趋势。',
+        en: 'Page counters may repeat cached fields; timestamps are report times, not necessarily fresh measurements. Exit memory=0 without detail clears the reporter and does not measure resource release. A single observation does not establish a trend.',
+    });
+    const usable = samples.filter((s) => s.totalBytes !== 0 || s.graphics.length > 0);
+    const appIds = [...new Set(canvas.map((c) => c.appId))];
+    const makeSeries = (name, unit, isAnimax = false) => ({
+        name,
+        label: isAnimax ? undefined : label(name),
+        colorKey: colorKey(name),
+        unit,
+        points: usable.map((s) => {
+            if (isAnimax)
+                return point(s.tsMs, s.id, s.graphics.filter((c) => c.category === name).map((c) => c.sizeBytes));
+            const apps = appIds.map((appId) => point(s.tsMs, s.id, s.graphics
+                .filter((c) => /canvas/i.test(c.category) && c.appId === appId && Object.prototype.hasOwnProperty.call(c.detail, name))
+                .map((c) => c.detail[name])));
+            const missing = apps.find((p) => p.unavailable);
+            return {
+                tsMs: s.tsMs,
+                sourceTsMs: s.tsMs,
+                counterId: s.id,
+                value: missing ? 0 : apps.reduce((sum, p) => sum + p.value, 0),
+                unavailable: missing?.unavailable,
+                rawValues: apps.flatMap((p) => p.rawValues ?? []),
+            };
+        }),
+    });
+    const bytes = keys.filter((k) => k.startsWith('krypton.') && k.endsWith('.bytes')).map((k) => makeSeries(k, 'bytes'));
+    bytes.push(...animax.map((k) => makeSeries(k, 'bytes', true)));
+    const comparisons = keys.includes('krypton.total.estimated_bytes')
+        ? [makeSeries('krypton.total.estimated_bytes', 'bytes')]
+        : [];
+    page.analysis.graphicMemoryChart = {
+        id: `page_${page.instanceId}_graphics`,
+        title: 'Graphic Component Memory Usage',
+        xStartTsMs: start,
+        xEndTsMs: end,
+        zeroBaseline: true,
+        renderMode: 'stacked-area',
+        series: alignGraphicSeries(bytes, end),
+        graphics: { notes, comparisons: alignGraphicSeries(comparisons, end) },
+    };
+    summarizeMemory(page.analysis.graphicMemoryChart, traceStartMs);
+    if (canvas.length)
+        page.analysis.canvasResourceChart = {
+            id: `page_${page.instanceId}_canvas_counts`,
+            title: 'Canvas Graphics Resource Counts',
+            xStartTsMs: start,
+            xEndTsMs: end,
+            zeroBaseline: true,
+            series: alignGraphicSeries(keys
+                .filter((k) => k.startsWith('krypton.') && (k.endsWith('.count') || k === 'krypton.total.object_count'))
+                .map((k) => makeSeries(k, 'count')), end),
+            graphics: {
+                notes: [
+                    estimateNote,
+                    {
+                        zh: '资源 count 与组件 instanceCount 不同。对象总数、WebGL 总类和子类存在包含关系，不能堆叠或求和。',
+                        en: 'Resource counts differ from UI instanceCount. Total objects, WebGL generic objects and subtypes overlap; they must not be stacked or summed.',
+                    },
+                ],
+            },
+        };
+}
+function isAnimaxSeries(series) {
+    return /animax/i.test(series.name) && !series.name.startsWith('krypton.');
+}
+/** Sum each category across active pages; page exit removes its contribution, not a measured release. */
+function aggregateAnimaxSeries(pages, start, end) {
+    const categories = new Set(pages.flatMap((page) => (page.analysis.graphicMemoryChart?.series ?? []).filter(isAnimaxSeries).map((series) => series.name)));
+    return [...categories].sort().map((name) => {
+        const inputs = pages.flatMap((page) => {
+            const series = page.analysis.graphicMemoryChart?.series.find((s) => s.name === name);
+            return series
+                ? [
+                    {
+                        page,
+                        series,
+                        index: -1,
+                        start: Math.max(start, page.createTsMs ?? start),
+                        end: Math.min(end, page.shellDestroyTsMs ?? end),
+                    },
+                ]
+                : [];
+        });
+        const times = [
+            ...new Set([
+                start,
+                end,
+                ...inputs.flatMap((input) => [input.start, input.end, ...input.series.points.map((p) => p.tsMs)]),
+            ]),
+        ]
+            .filter((ts) => ts >= start && ts <= end)
+            .sort((a, b) => a - b);
+        return {
+            name,
+            colorKey: name,
+            unit: 'bytes',
+            points: times.map((tsMs) => {
+                const active = inputs.filter((input) => tsMs >= input.start && (tsMs < input.end || (tsMs === end && input.page.shellDestroyTsMs === undefined)));
+                const observations = active.map((input) => {
+                    while (input.index + 1 < input.series.points.length && input.series.points[input.index + 1].tsMs <= tsMs)
+                        input.index += 1;
+                    return input.series.points[input.index];
+                });
+                const known = observations.filter((p) => !!p && !p.unavailable);
+                const missing = known.length !== active.length;
+                return {
+                    tsMs,
+                    value: known.reduce((sum, p) => sum + p.value, 0),
+                    unavailable: active.length > 0 && known.length === 0 ? 'active page estimates unavailable' : undefined,
+                    partial: missing || known.some((p) => p.partial),
+                    instanceIds: active.map((input) => input.page.instanceId),
+                    ...(known.length ? { sourceTsMs: Math.max(...known.map((p) => p.sourceTsMs ?? p.tsMs)) } : {}),
+                };
+            }),
+        };
+    });
+}
+function graphicComparison(krypton, animax, end) {
+    const aligned = alignGraphicSeries([krypton, ...animax], end);
+    return {
+        name: 'Graphic Total Estimate',
+        label: { zh: 'Graphic总估算（Krypton + AnimaX）', en: 'Graphic total estimate (Krypton + AnimaX)' },
+        unit: 'bytes',
+        points: aligned[0].points.map((_, index) => {
+            const points = aligned.map((series) => series.points[index]);
+            const known = points.filter((p) => !p.unavailable);
+            return {
+                tsMs: points[0].tsMs,
+                value: known.reduce((sum, p) => sum + p.value, 0),
+                unavailable: known.length === 0 ? 'estimates unavailable' : undefined,
+                partial: known.length !== points.length || known.some((p) => p.partial),
+            };
+        }),
+    };
+}
+async function queryKryptonCharts(traceQuery, start, end, pages = []) {
+    const rows = await traceQuery.query(`
+    SELECT ct.id track_id, ct.name, pct.upid, c.id counter_id, c.ts, c.value
+    FROM counter_track ct
+    LEFT JOIN process_counter_track pct ON pct.id = ct.id
+    LEFT JOIN counter c ON c.track_id = ct.id
+    WHERE ct.name GLOB 'Krypton*' OR ct.name = 'summary.graphics'
+    ORDER BY ct.id, c.ts, c.id
+  `);
+    const groups = new Map();
+    const graphicsTracks = new Map();
+    for (const row of rows) {
+        const name = String(row['name']);
+        if (name === 'summary.graphics') {
+            if (row['upid'] == null)
+                continue;
+            const upid = Number(row['upid']);
+            const tracks = graphicsTracks.get(upid) ?? [];
+            graphicsTracks.set(upid, tracks);
+            const trackId = Number(row['track_id']);
+            let series = tracks.find((s) => s.trackId === trackId);
+            if (!series) {
+                series = {
+                    name,
+                    label: { zh: '系统图形内存 · summary.graphics', en: 'System graphics memory · summary.graphics' },
+                    trackId,
+                    unit: 'bytes',
+                    renderMode: 'line',
+                    interpolation: 'linear',
+                    color: '#dc2626',
+                    points: [],
+                };
+                tracks.push(series);
+            }
+            if (row['ts'] != null)
+                series.points.push(point(Number(row['ts']) / 1e6, Number(row['counter_id']), [row['value']]));
+            continue;
+        }
+        if (!/(Mem|Cnt)$/.test(name) && name !== 'KryptonTotalMemEst')
+            continue;
+        const processUpid = row['upid'] == null ? undefined : Number(row['upid']);
+        // Unknown process tracks are not safe to merge.
+        const key = processUpid === undefined ? `unknown_${row['track_id']}` : String(processUpid);
+        const group = groups.get(key) ?? { processUpid, tracks: new Map(), pages: [] };
+        groups.set(key, group);
+        const trackId = Number(row['track_id']);
+        const series = group.tracks.get(trackId) ?? {
+            name,
+            label: label(name),
+            colorKey: colorKey(name),
+            trackId,
+            unit: name.endsWith('Cnt') ? 'count' : 'bytes',
+            points: [],
+        };
+        group.tracks.set(trackId, series);
+        if (row['ts'] != null)
+            series.points.push(point(Number(row['ts']) / 1e6, Number(row['counter_id']), [row['value']]));
+    }
+    // Page estimates are independent of page selection, but require a matching global Krypton group.
+    for (const page of pages) {
+        if (!page.analysis.graphicMemoryChart?.series.some(isAnimaxSeries))
+            continue;
+        if (page.processUpid !== undefined)
+            groups.get(String(page.processUpid))?.pages.push(page);
+    }
+    return [...groups].map(([key, group]) => {
+        const tracks = [...group.tracks.values()].sort((a, b) => a.name.localeCompare(b.name));
+        const names = tracks.map((s) => s.name);
+        const ambiguous = [...new Set(names.filter((name, i) => names.indexOf(name) !== i))];
+        const unique = tracks.filter((s) => !ambiguous.includes(s.name));
+        const animax = aggregateAnimaxSeries(group.pages, start, end);
+        const notes = [
+            estimateNote,
+            {
+                zh: '各轨道独立异步上报，按各自最近一次观测对齐；KryptonTotalMemEst 仅作独立对照。进程全局记录独立于页面/App，不要求等于页面之和；生命周期气泡仅作背景，不提供页面归因。',
+                en: 'Tracks report asynchronously and are aligned by their own latest observations. KryptonTotalMemEst is an independent comparison. Process recording is separate from page/App bookkeeping and need not equal page sums. Lifecycle bubbles provide context, not page attribution.',
+            },
+        ];
+        if (ambiguous.length)
+            notes.push({
+                zh: `同进程同名轨道归属不明，以下资源不可用：${ambiguous.join(', ')}`,
+                en: `Ambiguous same-name tracks in this process are unavailable: ${ambiguous.join(', ')}`,
+            });
+        const memoryNotes = [...notes];
+        if (animax.length)
+            memoryNotes.push({
+                zh: 'Graphic 合计与占比包含 Krypton 内存分量及同进程 AnimaX 页面估算。同名 AnimaX 类别按存活页面求和，每页 sizeBytes 只计一次；首报前及缺失值为未知，页面退出后不再计入该页估算，这不代表已测得实际释放。Graphic 总估算对照为 KryptonTotalMemEst 加 AnimaX；部分来源缺失时只显示已知部分。AnimaX 值可能来自 Player 缓存。',
+                en: 'Graphic sums and shares include Krypton memory components and AnimaX page estimates in the same process. Each AnimaX category sums active pages, counting each page sizeBytes once. Values are unknown before reporting or when missing; page exit removes its estimate without measuring actual release. The Graphic total estimate comparison adds AnimaX to KryptonTotalMemEst; missing sources yield known-part values only. AnimaX values may be cached by Players.',
+            });
+        const comparisons = unique.filter((s) => s.name === 'KryptonTotalMemEst');
+        if (animax.length && comparisons[0])
+            comparisons.push(graphicComparison(comparisons[0], animax, end));
+        const base = { xStartTsMs: start, xEndTsMs: end, zeroBaseline: true, events: [] };
+        const memoryChart = {
+            ...base,
+            id: `krypton_${key}_memory`,
+            title: 'Graphic Resource Memory',
+            renderMode: 'stacked-area',
+            series: alignGraphicSeries([...unique.filter((s) => s.name.endsWith('Mem')), ...animax], end),
+            graphics: {
+                notes: memoryNotes,
+                filterPageEvents: true,
+                comparisons: alignGraphicSeries(comparisons, end),
+            },
+        };
+        const overlays = group.processUpid === undefined ? [] : (graphicsTracks.get(group.processUpid) ?? []);
+        if (overlays.length === 1) {
+            memoryChart.series.push(...alignGraphicSeries(overlays, end));
+            memoryNotes.push({
+                zh: '红色细折线 summary.graphics 为系统上报的进程图形内存，独立于资源估算；使用相同 bytes 纵轴，不计入面积合计、占比、资源峰值或 Graphic 总估算。折线随原始采样连接，首报前未知。',
+                en: 'The thin red summary.graphics line is system-reported process graphics memory, independent of resource estimates. It shares the bytes axis but is excluded from area sums, shares, resource peaks and the Graphic total estimate. The line connects observed samples and is unknown before the first report.',
+            });
+        }
+        else if (overlays.length > 1) {
+            memoryNotes.push({
+                zh: '同进程存在多条 summary.graphics 轨道，无法唯一匹配，未叠加系统图形内存折线。',
+                en: 'Multiple summary.graphics tracks in this process prevent unique matching; the system graphics line is omitted.',
+            });
+        }
+        const countChart = {
+            ...base,
+            id: `krypton_${key}_counts`,
+            title: 'Krypton Graphics Resource Counts',
+            series: alignGraphicSeries(unique.filter((s) => s.unit === 'count'), end),
+            graphics: {
+                notes: [...notes, { zh: '计数范围存在重叠，不求和。', en: 'Count scopes overlap and are not summed.' }],
+                filterPageEvents: true,
+            },
+        };
+        summarizeMemory(memoryChart, start);
+        return { processUpid: group.processUpid, memoryChart, countChart };
+    });
+}
+//# sourceMappingURL=graphics_memory.js.map
+
+/***/ },
+
 /***/ 8536
 (__unused_webpack_module, exports) {
 
+"use strict";
 
 // Copyright 2026 The Lynx Authors. All rights reserved.
 // Licensed under the Apache License Version 2.0 that can be found in the
@@ -456,6 +1299,7 @@ async function queryAggregate(traceQuery, start_ts_ms, end_ts_ms, names, track_i
 /***/ 4473
 (__unused_webpack_module, exports, __webpack_require__) {
 
+"use strict";
 
 // Copyright 2026 The Lynx Authors. All rights reserved.
 // Licensed under the Apache License Version 2.0 that can be found in the
@@ -478,6 +1322,7 @@ async function queryAncestors(traceQuery, sliceId) {
 /***/ 880
 (__unused_webpack_module, exports, __webpack_require__) {
 
+"use strict";
 
 // Copyright 2026 The Lynx Authors. All rights reserved.
 // Licensed under the Apache License Version 2.0 that can be found in the
@@ -500,6 +1345,7 @@ async function queryById(traceQuery, slice_id) {
 /***/ 7820
 (__unused_webpack_module, exports) {
 
+"use strict";
 
 // Copyright 2026 The Lynx Authors. All rights reserved.
 // Licensed under the Apache License Version 2.0 that can be found in the
@@ -517,6 +1363,7 @@ async function queryByRawSql(traceQuery, sql) {
 /***/ 4203
 (__unused_webpack_module, exports, __webpack_require__) {
 
+"use strict";
 
 // Copyright 2026 The Lynx Authors. All rights reserved.
 // Licensed under the Apache License Version 2.0 that can be found in the
@@ -562,6 +1409,7 @@ async function queryBySearchText(traceQuery, searchText) {
 /***/ 1323
 (__unused_webpack_module, exports, __webpack_require__) {
 
+"use strict";
 
 // Copyright 2026 The Lynx Authors. All rights reserved.
 // Licensed under the Apache License Version 2.0 that can be found in the
@@ -594,6 +1442,7 @@ async function queryByTimeWindow(traceQuery, start_ts_ms, end_ts_ms, track_id) {
 /***/ 8051
 (__unused_webpack_module, exports, __webpack_require__) {
 
+"use strict";
 
 // Copyright 2026 The Lynx Authors. All rights reserved.
 // Licensed under the Apache License Version 2.0 that can be found in the
@@ -617,6 +1466,7 @@ async function queryDescendants(traceQuery, sliceId) {
 /***/ 2363
 (__unused_webpack_module, exports, __webpack_require__) {
 
+"use strict";
 
 // Copyright 2026 The Lynx Authors. All rights reserved.
 // Licensed under the Apache License Version 2.0 that can be found in the
@@ -652,6 +1502,7 @@ async function queryFlowEvents(traceQuery, slice_id) {
 /***/ 192
 (__unused_webpack_module, exports, __webpack_require__) {
 
+"use strict";
 
 // Copyright 2026 The Lynx Authors. All rights reserved.
 // Licensed under the Apache License Version 2.0 that can be found in the
@@ -679,6 +1530,7 @@ async function queryLongTasks(traceQuery, track_id, min_duration_ms) {
 /***/ 3438
 (__unused_webpack_module, exports) {
 
+"use strict";
 
 // Copyright 2026 The Lynx Authors. All rights reserved.
 // Licensed under the Apache License Version 2.0 that can be found in the
@@ -746,6 +1598,7 @@ function getBundleFromUrl(url) {
 /***/ 1625
 (__unused_webpack_module, exports, __webpack_require__) {
 
+"use strict";
 
 // Copyright 2026 The Lynx Authors. All rights reserved.
 // Licensed under the Apache License Version 2.0 that can be found in the
@@ -755,6 +1608,8 @@ exports.queryVMMemory = queryVMMemory;
 exports.querySharedBtsLoadedPages = querySharedBtsLoadedPages;
 exports.queryMemoryAnalysis = queryMemoryAnalysis;
 const constant_1 = __webpack_require__(7309);
+const graphics_memory_1 = __webpack_require__(2821);
+const query_page_metadata_1 = __webpack_require__(8962);
 const PAGE_CREATE_EARLY_MS = 200;
 const GC_SETTLE_MS = 10;
 const MAX_ATTENTION_MS = 5000;
@@ -763,7 +1618,6 @@ const OVERLAP_PEAK_WINDOW_MS = 3000;
 const HIGH_MEMORY_BYTES = 150 * 1024 * 1024;
 const PAGE_ROLLBACK_BYTES = 2 * 1024 * 1024;
 const MTS_POOL_GROWTH_BYTES = 3 * 1024 * 1024;
-const SHARED_BTS_LEAK_BYTES = 32 * 1024;
 const SUPPORTED_MEMORY_VMS = new Set(['quickjs(gc)', 'quickjs(rc)']);
 const URL_EVENT_NAMES = [
     'LynxView::loadTemplateBundle',
@@ -813,13 +1667,16 @@ function normalizeVmEngineDesc(desc) {
 function supportsMemory(vmType) {
     return SUPPORTED_MEMORY_VMS.has(vmType.toLowerCase());
 }
-function sameNumberSet(left, right) {
-    if (left.length !== right.length) {
-        return false;
+function parseBtsSlotId(key) {
+    const match = /^(?:debug\.)?slot_(\d+)$/.exec(key);
+    if (!match?.[1]) {
+        return undefined;
     }
-    const sortedLeft = [...left].sort((a, b) => a - b);
-    const sortedRight = [...right].sort((a, b) => a - b);
-    return sortedLeft.every((value, index) => value === sortedRight[index]);
+    const slotId = Number(match[1]);
+    return Number.isSafeInteger(slotId) && slotId >= 0 && slotId <= 255 ? slotId : undefined;
+}
+function isBtsPageSlot(slotId) {
+    return slotId !== undefined && Number.isInteger(slotId) && slotId >= 3 && slotId <= 255;
 }
 function lastAt(items, tsMs) {
     let low = 0;
@@ -935,10 +1792,10 @@ function analyzeTrend(series, minimumSamples = 10) {
         sampleCount: samples.length,
         reason: rising
             ? sparseSamples
-                ? 'GC 后内存水位整体上移，稳健斜率为正，且首尾差异超过噪声阈值。'
+                ? 'VM_GC 后内存水位整体上移，稳健斜率为正，且首尾差异超过噪声阈值。'
                 : '平滑后的基线持续上移，稳健斜率为正，且首尾差异超过噪声阈值。'
             : sparseSamples
-                ? '未同时满足 GC 后内存水位整体上移、正斜率和显著首尾差异。'
+                ? '未同时满足 VM_GC 后内存水位整体上移、正斜率和显著首尾差异。'
                 : '未同时满足基线持续上移、正斜率和显著首尾差异。',
     };
 }
@@ -959,8 +1816,8 @@ async function queryEvents(traceQuery) {
         'page_uses_bts_vm',
         'BTSRuntime::Destroy',
         'destroy_vm_instance',
+        'VM_GC',
         'RunGC',
-        'will_capture_snapshot',
         'capture_snapshot',
         ...URL_EVENT_NAMES,
     ];
@@ -971,18 +1828,41 @@ async function queryEvents(traceQuery) {
       s.name,
       s.ts,
       s.dur,
+      CASE WHEN s.name = 'destroy_vm_instance' AND s.dur >= 0 THEN (
+        SELECT parent.id FROM ancestor_slice(s.id) parent
+        WHERE parent.name = 'BTSRuntime::Destroy' AND parent.dur >= 0
+        ORDER BY parent.depth DESC LIMIT 1
+      ) END AS runtime_destroy_slice_id,
+      COALESCE(t.upid, pt.upid) AS upid,
       MAX(CASE WHEN a.flat_key IN ('debug.instance_id', 'args.instance_id') THEN a.display_value END) instance_id,
       MAX(CASE WHEN a.flat_key IN ('debug.url', 'args.url') THEN a.display_value END) url,
-      MAX(CASE WHEN a.flat_key = 'debug.desc' THEN COALESCE(a.string_value, a.display_value) END) desc,
-      MAX(CASE WHEN a.flat_key = 'debug.group_id' THEN a.display_value END) group_id,
-      MAX(CASE WHEN a.flat_key = 'debug.ptr' THEN a.display_value END) ptr,
+      MAX(
+        CASE
+          WHEN a.flat_key IN ('debug.desc', 'args.desc', 'desc')
+          THEN COALESCE(a.string_value, a.display_value)
+        END
+      ) desc,
+      MAX(CASE WHEN a.flat_key IN ('debug.group_id', 'args.group_id', 'group_id') THEN a.display_value END) group_id,
+      MAX(CASE WHEN a.flat_key IN ('debug.ptr', 'args.ptr', 'ptr') THEN a.display_value END) ptr,
+      MAX(CASE WHEN a.flat_key IN ('debug.slot', 'args.slot') THEN a.display_value END) slot,
       MAX(CASE WHEN a.flat_key = 'debug.snapshot_id' THEN a.display_value END) snapshot_id,
       MAX(CASE WHEN a.flat_key = 'debug.id' THEN a.display_value END) snapshot_vm_id,
       MAX(CASE WHEN a.flat_key = 'debug.total_length' THEN a.display_value END) total_length,
-      MAX(CASE WHEN a.flat_key = 'debug.chunk_count' THEN a.display_value END) chunk_count
+      MAX(CASE WHEN a.flat_key = 'debug.chunk_count' THEN a.display_value END) chunk_count,
+      MAX(CASE WHEN a.flat_key = 'debug.retained_bytes' THEN a.display_value END) retained_bytes,
+      MAX(CASE WHEN a.flat_key = 'debug.trigger_retained_bytes' THEN a.display_value END) trigger_retained_bytes,
+      MAX(CASE WHEN a.flat_key = 'debug.previous_retained_bytes' THEN a.display_value END) previous_retained_bytes,
+      MAX(CASE WHEN a.flat_key = 'debug.post_exit_page_count' THEN a.display_value END) post_exit_page_count,
+      MAX(CASE WHEN a.flat_key = 'debug.capture_reason' THEN a.display_value END) capture_reason,
+      MAX(CASE WHEN a.flat_key = 'debug.include_internal_allocations' THEN a.display_value END) include_internal_allocations,
+      MAX(CASE WHEN a.flat_key = 'debug.change_percent' THEN a.display_value END) change_percent
     FROM slice s
     LEFT JOIN args a ON a.arg_set_id = s.arg_set_id
+    LEFT JOIN thread_track tt ON tt.id = s.track_id
+    LEFT JOIN thread t ON t.utid = tt.utid
+    LEFT JOIN process_track pt ON pt.id = s.track_id
     WHERE s.name IN (${quotedNames})
+      AND NOT (s.name IN ('LynxShell::~LynxShell', 'BTSRuntime::Destroy', 'VM_GC', 'RunGC') AND s.dur < 0)
     GROUP BY s.id
     ORDER BY s.ts
   `);
@@ -995,14 +1875,26 @@ async function queryEvents(traceQuery) {
             tsMs,
             endTsMs: tsMs + durationMs,
             instanceId: toOptionalNumber(row['instance_id']),
+            upid: toOptionalNumber(row['upid']),
+            runtimeDestroySliceId: toOptionalNumber(row['runtime_destroy_slice_id']),
             url: toString(row['url']),
             desc: toString(row['desc']),
             groupId: toString(row['group_id']),
             ptr: toString(row['ptr']),
+            slot: toOptionalNumber(row['slot']),
             snapshotId: toString(row['snapshot_id']),
             snapshotVmId: toString(row['snapshot_vm_id']),
             totalLength: toNumber(row['total_length']),
             chunkCount: toNumber(row['chunk_count']),
+            retainedBytes: toOptionalNumber(row['retained_bytes']),
+            triggerRetainedBytes: toOptionalNumber(row['trigger_retained_bytes']),
+            previousRetainedBytes: toOptionalNumber(row['previous_retained_bytes']),
+            postExitPageCount: toOptionalNumber(row['post_exit_page_count']),
+            captureReason: toString(row['capture_reason']),
+            includeInternalAllocations: row['include_internal_allocations'] === null || row['include_internal_allocations'] === undefined
+                ? undefined
+                : ['1', 'true'].includes(toString(row['include_internal_allocations']).toLowerCase()),
+            changePercent: toOptionalNumber(row['change_percent']),
         };
     });
 }
@@ -1052,6 +1944,7 @@ async function queryTrackAndSampleData(traceQuery) {
             tsMs: toNumber(row['ts']) / constant_1.NS_TO_MS,
             totalBytes: toNumber(row['value']),
             uiCounts: {},
+            graphics: [],
         };
         sampleById.set(sample.id, sample);
         const current = samples.get(track.instanceId) ?? [];
@@ -1062,6 +1955,7 @@ async function queryTrackAndSampleData(traceQuery) {
     SELECT
       c.id counter_id,
       a.flat_key,
+      a.string_value component_json,
       json_extract(a.string_value, '$.category') category,
       json_extract(a.string_value, '$.sizeBytes') size_bytes,
       json_extract(a.string_value, '$.instanceCount') instance_count,
@@ -1072,7 +1966,8 @@ async function queryTrackAndSampleData(traceQuery) {
     WHERE c.track_id IN (${trackIds})
       AND a.string_value IS NOT NULL
       AND json_valid(a.string_value)
-      AND json_extract(a.string_value, '$.category') IS NOT NULL
+      AND (json_extract(a.string_value, '$.category') IS NOT NULL
+        OR lower(a.flat_key) LIKE '%canvas%' OR lower(a.flat_key) LIKE '%animax%')
     ORDER BY c.id
   `);
     for (const row of detailRows) {
@@ -1080,7 +1975,10 @@ async function queryTrackAndSampleData(traceQuery) {
         if (!sample) {
             continue;
         }
-        const category = toString(row['category']);
+        const graphic = (0, graphics_memory_1.parseGraphicComponent)(toString(row['component_json']), toString(row['flat_key']));
+        if (graphic)
+            sample.graphics.push(graphic);
+        const category = graphic?.category ?? toString(row['category']);
         const memory = {
             accumulateBytes: toNumber(row['size_bytes']),
             rssBytes: toNumber(row['base_bytes']) + toNumber(row['page_rss_bytes']),
@@ -1130,6 +2028,7 @@ async function queryBtsMemoryTracks(traceQuery) {
     ORDER BY c.track_id, c.ts
   `);
     const tracks = new Map();
+    const samplesById = new Map();
     for (const row of rows) {
         const trackId = toNumber(row['track_id']);
         const tsMs = toNumber(row['ts']) / constant_1.NS_TO_MS;
@@ -1142,7 +2041,9 @@ async function queryBtsMemoryTracks(traceQuery) {
                 accumulateBytes: toNumber(row['value']),
                 rssBytes: toNumber(row['base_usage']) + toNumber(row['page_rss_usage']),
             },
+            slots: {},
         };
+        samplesById.set(sample.id, sample);
         const current = tracks.get(trackId) ?? {
             id: trackId,
             name: toString(row['name']),
@@ -1156,6 +2057,26 @@ async function queryBtsMemoryTracks(traceQuery) {
         current.lastTsMs = Math.max(current.lastTsMs, tsMs);
         current.samples.push(sample);
         tracks.set(trackId, current);
+    }
+    const slotRows = await traceQuery.query(`
+    SELECT c.id counter_id, a.flat_key, a.display_value
+    FROM counter_track ct
+    JOIN counter c ON c.track_id = ct.id
+    JOIN args a ON a.arg_set_id = c.arg_set_id
+    WHERE ct.name GLOB 'bts_vm_acc_*'
+      AND (
+        a.flat_key GLOB 'debug.slot_[0-9]*'
+        OR a.flat_key GLOB 'slot_[0-9]*'
+      )
+    ORDER BY c.id, a.flat_key
+  `);
+    for (const row of slotRows) {
+        const sample = samplesById.get(toNumber(row['counter_id']));
+        const slotId = parseBtsSlotId(toString(row['flat_key']));
+        const value = toNumber(row['display_value'], Number.NaN);
+        if (sample && slotId !== undefined && Number.isFinite(value)) {
+            sample.slots[slotId] = Math.max(0, value);
+        }
     }
     return tracks;
 }
@@ -1197,6 +2118,7 @@ async function queryPoolStates(traceQuery) {
         args[toString(row['flat_key'])] = toString(row['string_value'] ?? row['display_value']);
         grouped.set(id, args);
         metadata.set(id, {
+            id,
             name: toString(row['name']),
             tsMs: toNumber(row['ts']) / constant_1.NS_TO_MS,
         });
@@ -1209,12 +2131,14 @@ async function queryPoolStates(traceQuery) {
         }
         let accumulateBytes = 0;
         let rssBytes = 0;
+        let instanceCount = 0;
         for (const [key, value] of Object.entries(args)) {
             if (!key.startsWith('debug.id_')) {
                 continue;
             }
             try {
                 const memory = JSON.parse(value);
+                instanceCount += 1;
                 accumulateBytes += toNumber(memory['acc_usage']);
                 rssBytes += toNumber(memory['base_usage']) + toNumber(memory['page_rss_usage']);
             }
@@ -1222,10 +2146,20 @@ async function queryPoolStates(traceQuery) {
                 // Ignore malformed pool entries and retain the remaining valid entries.
             }
         }
+        const isGlobalPoolArg = args['debug.is_global_pool'];
+        const isGlobalPool = isGlobalPoolArg === '1' ? true : isGlobalPoolArg === '0' ? false : undefined;
+        const url = event.name === 'mts_vm_pool_state'
+            ? isGlobalPool
+                ? 'global_pool'
+                : args['debug.url']?.trim() || 'Unknown URL'
+            : '';
         states.push({
             ...event,
             poolInstanceId: args['debug.pool_instance_id'] ?? 'bts',
+            url,
+            isGlobalPool,
             destroyed: args['debug.destroyed'] === '1',
+            instanceCount,
             memory: { accumulateBytes, rssBytes },
         });
     }
@@ -1280,11 +2214,11 @@ function buildPages(events, tracks, samples, traceStartMs, traceEndMs, options) 
             btsVmType: '',
             btsVmName: '',
             btsVmGeneration: 0,
+            btsSlot: btsCreateEvent?.slot,
             sharedBts: false,
             classification: preExisting ? 'pre-existing' : 'overlapping',
             selected,
             analysis: {
-                sharedBtsLeaks: [],
                 trendCharts: [],
                 trends: [],
                 notes: [],
@@ -1316,6 +2250,7 @@ function buildVms(events, pages, traceStartMs) {
             instanceIds: [event.instanceId],
             createTsMs: event.tsMs,
             destroyTsMs: page.destroyTsMs,
+            gcEvents: [],
             destroyed: page.destroyed,
             supportsMemory: supportsMemory(type),
         });
@@ -1323,17 +2258,40 @@ function buildVms(events, pages, traceStartMs) {
     const activeByPtr = new Map();
     const activeByName = new Map();
     const nextGeneration = new Map();
+    const runtimeDestructions = new Map(events.filter((e) => e.name === 'BTSRuntime::Destroy').map((e) => [e.id, e]));
     const btsEvents = events
-        .filter((event) => event.name === 'page_uses_bts_vm' || event.name === 'destroy_vm_instance')
-        .sort((a, b) => a.tsMs - b.tsMs);
+        .filter((event) => event.name === 'page_uses_bts_vm' || event.name === 'destroy_vm_instance' || event.name === 'VM_GC')
+        .sort((a, b) => {
+        const leftTsMs = a.name === 'VM_GC' ? a.endTsMs : a.tsMs;
+        const rightTsMs = b.name === 'VM_GC' ? b.endTsMs : b.tsMs;
+        return leftTsMs - rightTsMs || a.id - b.id;
+    });
     for (const event of btsEvents) {
+        if (event.name === 'VM_GC') {
+            const active = activeByPtr.get(event.ptr);
+            if (active) {
+                active.gcEvents.push({ sliceId: event.id, tsMs: event.endTsMs });
+            }
+            continue;
+        }
         if (event.name === 'destroy_vm_instance') {
             const active = activeByPtr.get(event.ptr);
             if (!active) {
                 continue;
             }
-            active.destroyTsMs = event.endTsMs;
+            active.destroyTsMs = event.tsMs;
             active.destroyed = true;
+            const runtime = event.runtimeDestroySliceId === undefined ? undefined : runtimeDestructions.get(event.runtimeDestroySliceId);
+            // A named shared group can still have just one user in this generation.
+            // A later VM death (even on the same pointer) is not evidence of page teardown.
+            if (runtime?.instanceId !== undefined &&
+                active.ptr &&
+                event.ptr === active.ptr &&
+                active.instanceIds.length === 1 &&
+                active.instanceIds[0] === runtime.instanceId &&
+                (event.instanceId === undefined || event.instanceId === runtime.instanceId)) {
+                active.solePageTeardown = { runtimeDestroySliceId: runtime.id, vmDestroySliceId: event.id };
+            }
             nextGeneration.set(active.name, active.generation + 1);
             for (const [ptr, candidate] of activeByPtr) {
                 if (candidate === active) {
@@ -1355,7 +2313,7 @@ function buildVms(events, pages, traceStartMs) {
         let vm = activeByPtr.get(event.ptr) ?? activeByName.get(name);
         if (!vm) {
             const generation = nextGeneration.get(name) ?? 0;
-            vm = {
+            const createdVm = {
                 id: `bts_${name}_${generation}`,
                 kind: 'bts',
                 name,
@@ -1365,11 +2323,13 @@ function buildVms(events, pages, traceStartMs) {
                 shared,
                 instanceIds: [],
                 createTsMs: event.tsMs,
+                gcEvents: [],
                 destroyed: false,
                 supportsMemory: supportsMemory(normalizeVmEngineDesc(event.desc)),
             };
-            vms.push(vm);
-            activeByName.set(name, vm);
+            vm = createdVm;
+            vms.push(createdVm);
+            activeByName.set(name, createdVm);
         }
         activeByPtr.set(event.ptr, vm);
         if (!vm.instanceIds.includes(event.instanceId)) {
@@ -1380,6 +2340,7 @@ function buildVms(events, pages, traceStartMs) {
         page.btsVmName = vm.name;
         page.btsVmGeneration = vm.generation;
         page.btsVmPtr = vm.ptr;
+        page.btsSlot ??= event.slot;
         page.sharedBts = vm.shared;
         page.btsDestroyed = vm.destroyed;
     }
@@ -1403,7 +2364,7 @@ function assignBtsMemoryTracks(vms, tracks, traceEndMs) {
     const warnings = [];
     for (const vm of vms.filter((item) => item.kind === 'bts' && item.supportsMemory)) {
         const vmEndTsMs = vm.destroyTsMs ?? traceEndMs;
-        const candidates = [...tracks.values()].filter((track) => track.ptr === vm.ptr && track.firstTsMs >= vm.createTsMs && track.firstTsMs <= vmEndTsMs);
+        const candidates = [...tracks.values()].filter((track) => track.ptr === vm.ptr && track.lastTsMs >= vm.createTsMs && track.firstTsMs <= vmEndTsMs);
         if (candidates.length === 1) {
             vm.memoryTrackId = candidates[0]?.id;
             continue;
@@ -1414,14 +2375,9 @@ function assignBtsMemoryTracks(vms, tracks, traceEndMs) {
     }
     return warnings;
 }
-function buildSnapshots(events, vms) {
-    const willById = new Map(events
-        .filter((event) => event.name === 'will_capture_snapshot' && event.snapshotId)
-        .map((event) => [event.snapshotId, event]));
+function buildSnapshots(events, vms, pages, tracks) {
     const snapshots = [];
     for (const capture of events.filter((event) => event.name === 'capture_snapshot' && event.snapshotId)) {
-        const will = willById.get(capture.snapshotId);
-        const willTsMs = will?.tsMs ?? capture.tsMs;
         let memory = { accumulateBytes: 0, rssBytes: 0 };
         let vmType = '';
         if (capture.desc.trimStart().startsWith('{')) {
@@ -1437,46 +2393,76 @@ function buildSnapshots(events, vms) {
                 vmType = normalizeVmEngineDesc(capture.desc);
             }
         }
-        const label = capture.snapshotVmId || will?.snapshotVmId || '';
-        let assignedVm;
-        const sharedMatch = /^(.*)\(shared bts\)$/.exec(label);
-        const singleMatch = /^instance_(\d+)\(single bts\)$/.exec(label);
-        const mtsMatch = /^instance_(\d+)\(mts\)$/.exec(label);
-        if (sharedMatch?.[1]) {
-            assignedVm = vms.find((vm) => vm.kind === 'bts' &&
-                vm.shared &&
-                vm.name === sharedMatch[1] &&
-                vm.createTsMs <= willTsMs &&
-                (vm.destroyTsMs === undefined || willTsMs < vm.destroyTsMs));
+        const label = capture.snapshotVmId;
+        const match = /^(mts_instance|bts_vm|bts_instance|bts_residual|bts_unknown|bts_common|bts_overflow)\/([^/]+)(?:\/slot_(\d+))?$/.exec(label);
+        const kind = (match?.[1] ?? 'unknown');
+        const pageScope = ['mts_instance', 'bts_instance', 'bts_residual'].includes(kind);
+        const instanceId = pageScope ? toOptionalNumber(match?.[2]) : undefined;
+        const specialSlot = { bts_unknown: 0, bts_common: 1, bts_overflow: 2 }[kind];
+        const slotId = toOptionalNumber(match?.[3]) ?? specialSlot ?? capture.slot;
+        const page = pages.find((item) => item.instanceId === instanceId);
+        const candidates = vms.filter((vm) => {
+            if (vm.createTsMs > capture.tsMs || (vm.destroyTsMs !== undefined && capture.tsMs > vm.destroyTsMs))
+                return false;
+            if (!pageScope)
+                return (kind !== 'unknown' &&
+                    vm.kind === 'bts' &&
+                    tracks.get(vm.memoryTrackId ?? -1)?.name === `bts_vm_acc_${match?.[2]}`);
+            if (kind === 'mts_instance')
+                return vm.kind === 'mts' && vm.instanceIds.includes(instanceId ?? -1);
+            return kind !== 'unknown' && vm.id === page?.btsVmId;
+        });
+        const errors = [];
+        if (candidates.length !== 1)
+            errors.push('快照不能唯一绑定 VM generation。');
+        if (capture.instanceId !== undefined && capture.instanceId !== instanceId)
+            errors.push('instance_id 与范围 ID 冲突。');
+        if (capture.slot !== undefined && capture.slot !== slotId)
+            errors.push('slot 与范围 ID 冲突。');
+        if ((kind === 'bts_instance' || kind === 'bts_residual') && (page?.btsSlot !== slotId || !isBtsPageSlot(slotId))) {
+            errors.push('页面专用 slot 归属不明确。');
         }
-        else if (singleMatch?.[1]) {
-            const instanceId = Number(singleMatch[1]);
-            assignedVm = vms.find((vm) => vm.kind === 'bts' && vm.instanceIds.includes(instanceId));
+        if (kind === 'bts_residual' && page?.btsDestroyTsMs !== undefined && capture.tsMs < page.btsDestroyTsMs) {
+            errors.push('residual 采集早于 BTS 页面销毁。');
         }
-        else if (mtsMatch?.[1]) {
-            assignedVm = vms.find((vm) => vm.kind === 'mts' && vm.instanceIds.includes(Number(mtsMatch[1])));
+        if (kind === 'bts_residual' && (capture.retainedBytes === undefined || capture.retainedBytes < 0)) {
+            errors.push('residual 缺少有效的 retained_bytes。');
         }
         snapshots.push({
             sliceId: capture.id,
             vmId: label,
             snapshotId: capture.snapshotId,
             index: 0,
-            willTsMs,
             captureTsMs: capture.tsMs,
-            dumpDurationMs: Math.max(0, capture.tsMs - willTsMs),
+            dumpDurationMs: capture.endTsMs > capture.tsMs ? capture.endTsMs - capture.tsMs : undefined,
             totalLength: capture.totalLength,
             chunkCount: capture.chunkCount,
             vmType,
             memory,
-            assignedVmId: assignedVm?.id,
+            assignedVmId: errors.length === 0 ? candidates[0]?.id : undefined,
+            kind,
+            instanceId,
+            slotId,
+            retainedBytes: capture.retainedBytes,
+            triggerRetainedBytes: capture.triggerRetainedBytes,
+            previousRetainedBytes: capture.previousRetainedBytes,
+            postExitPageCount: capture.postExitPageCount,
+            captureReason: capture.captureReason,
+            includeInternalAllocations: capture.includeInternalAllocations,
+            changePercent: capture.changePercent,
+            integrity: capture.chunkCount === 0 && capture.totalLength === 0 && capture.retainedBytes === 0
+                ? 'metadata-only'
+                : 'pending',
+            identityError: errors.length ? errors.join(' ') : undefined,
         });
     }
     const byLabel = new Map();
-    for (const snapshot of snapshots.sort((a, b) => a.willTsMs - b.willTsMs)) {
-        const current = byLabel.get(snapshot.vmId) ?? [];
+    for (const snapshot of snapshots.sort((a, b) => a.captureTsMs - b.captureTsMs || a.sliceId - b.sliceId)) {
+        const key = snapshot.assignedVmId ?? snapshot.vmId;
+        const current = byLabel.get(key) ?? [];
         current.push(snapshot);
         snapshot.index = current.length;
-        byLabel.set(snapshot.vmId, current);
+        byLabel.set(key, current);
     }
     return snapshots;
 }
@@ -1555,7 +2541,7 @@ function vmMemoryAt(context, vm, tsMs) {
     const track = context.btsMemoryTracks.get(vm.memoryTrackId ?? -1);
     return lastAt(track?.samples ?? [], tsMs)?.memory ?? { accumulateBytes: 0, rssBytes: 0 };
 }
-function buildSharedBtsVmAnalyses(context, leakEvents, issues) {
+function buildSharedBtsVmAnalyses(context, issues) {
     const charts = [];
     const analyses = [];
     context.vms
@@ -1569,28 +2555,51 @@ function buildSharedBtsVmAnalyses(context, leakEvents, issues) {
         if (!memoryTrack) {
             return;
         }
-        const sampleTimes = new Set([startTsMs, endTsMs]);
-        for (const sample of memoryTrack.samples) {
-            if (sample.tsMs >= startTsMs && sample.tsMs <= endTsMs) {
-                sampleTimes.add(sample.tsMs);
-            }
-        }
-        if (sampleTimes.size <= 1) {
+        const trackSamples = memoryTrack.samples.filter((sample) => sample.tsMs >= startTsMs && sample.tsMs <= endTsMs);
+        if (trackSamples.length === 0) {
             return;
         }
-        const sortedSampleTimes = [...sampleTimes].sort((left, right) => left - right);
-        const accumulatePoints = sortedSampleTimes.map((tsMs) => ({
-            tsMs,
-            value: vmMemoryAt(context, vm, tsMs).accumulateBytes,
-            loadedInstanceIds: sharedBtsLoadedPagesAt(context, vm, tsMs),
-        }));
-        const rssPoints = sortedSampleTimes
-            .sort((left, right) => left - right)
-            .map((tsMs) => ({
-            tsMs,
-            value: vmMemoryAt(context, vm, tsMs).rssBytes,
-            loadedInstanceIds: sharedBtsLoadedPagesAt(context, vm, tsMs),
-        }));
+        const chartSamples = [...trackSamples];
+        const lastSample = chartSamples[chartSamples.length - 1];
+        if (lastSample && lastSample.tsMs < endTsMs) {
+            chartSamples.push({ ...lastSample, tsMs: endTsMs });
+        }
+        const slotIds = [
+            ...new Set(chartSamples.flatMap((sample) => Object.keys(sample.slots).map((slotId) => Number(slotId)))),
+        ].sort((left, right) => left - right);
+        const series = slotIds.map((slotId) => {
+            const slotPages = vmPages
+                .filter((page) => page.btsSlot === slotId)
+                .sort((left, right) => left.instanceId - right.instanceId);
+            const name = slotId === 0
+                ? 'slot_0 (unknown)'
+                : slotId === 1
+                    ? 'slot_1 (common)'
+                    : slotId === 2
+                        ? 'slot_2 (overflow)'
+                        : slotPages.length === 1
+                            ? `slot_${slotId} (instance_id=${slotPages[0]?.instanceId})`
+                            : slotPages.length > 1
+                                ? `slot_${slotId} (instance_ids=${slotPages.map((page) => page.instanceId).join(', ')})`
+                                : `slot_${slotId}`;
+            return {
+                name,
+                unit: 'bytes',
+                renderMode: 'stacked-area',
+                slotId,
+                points: chartSamples.map((sample) => {
+                    const pagesAtSample = slotPages.filter((page) => page.btsCreateTsMs !== undefined && page.btsCreateTsMs <= sample.tsMs);
+                    return {
+                        tsMs: sample.tsMs,
+                        value: sample.slots[slotId] ?? 0,
+                        instanceIds: pagesAtSample.map((page) => page.instanceId),
+                        destroyedInstanceIds: pagesAtSample
+                            .filter((page) => page.btsDestroyTsMs !== undefined && page.btsDestroyTsMs <= sample.tsMs)
+                            .map((page) => page.instanceId),
+                    };
+                }),
+            };
+        });
         const pageIds = new Set(vm.instanceIds);
         const lifecycleEvents = context.events
             .filter((event) => (event.name === 'page_uses_bts_vm' || event.name === 'BTSRuntime::Destroy') &&
@@ -1603,17 +2612,18 @@ function buildSharedBtsVmAnalyses(context, leakEvents, issues) {
             return {
                 sliceId: event.id,
                 name: event.name,
-                tsMs: event.tsMs,
+                tsMs: event.name === 'BTSRuntime::Destroy' ? event.endTsMs : event.tsMs,
                 instanceId: event.instanceId,
                 url: page?.url || event.url,
             };
         });
-        const gcEvents = context.events
-            .filter((event) => event.name === 'RunGC' && event.tsMs >= startTsMs && event.tsMs <= endTsMs)
+        const vmGcEvents = vm.gcEvents
+            .filter((event) => event.tsMs >= startTsMs && event.tsMs <= endTsMs)
             .map((event) => ({
-            sliceId: event.id,
-            name: event.name,
+            sliceId: event.sliceId,
+            name: 'VM_GC',
             tsMs: event.tsMs,
+            renderMode: 'vertical-line',
         }));
         const destroyEvents = context.events
             .filter((event) => event.name === 'destroy_vm_instance' &&
@@ -1626,59 +2636,36 @@ function buildSharedBtsVmAnalyses(context, leakEvents, issues) {
             tsMs: event.tsMs,
         }));
         const snapshotEvents = context.snapshots
-            .filter((snapshot) => snapshot.assignedVmId === vm.id && snapshot.willTsMs >= startTsMs && snapshot.willTsMs <= endTsMs)
+            .filter((snapshot) => snapshot.assignedVmId === vm.id && snapshot.captureTsMs >= startTsMs && snapshot.captureTsMs <= endTsMs)
             .map((snapshot) => ({
             sliceId: snapshot.sliceId,
-            name: 'will_capture_snapshot',
-            tsMs: snapshot.willTsMs,
+            name: 'capture_snapshot',
+            tsMs: snapshot.captureTsMs,
+            instanceId: snapshot.instanceId,
             snapshotId: snapshot.snapshotId,
         }));
-        const events = [...lifecycleEvents, ...gcEvents, ...destroyEvents, ...snapshotEvents].sort((left, right) => left.tsMs - right.tsMs || left.name.localeCompare(right.name));
-        const issueEvents = leakEvents
-            .filter((event) => event.issue && event.vmId === vm.id && event.gcEndTsMs >= startTsMs && event.gcEndTsMs <= endTsMs)
-            .map((event) => ({
-            name: 'shared_bts_possible_leak',
-            tsMs: event.gcEndTsMs,
-            instanceIds: event.instanceIds,
-            confidence: event.confidence,
-            accumulateDeltaBytes: event.accumulateDeltaBytes,
-            rssDeltaBytes: event.rssDeltaBytes,
-        }));
-        const chartEvents = [...events, ...issueEvents].sort((left, right) => left.tsMs - right.tsMs || left.name.localeCompare(right.name));
-        const chartId = `shared_bts_heap_${index}`;
+        const events = [...lifecycleEvents, ...vmGcEvents, ...destroyEvents, ...snapshotEvents].sort((left, right) => left.tsMs - right.tsMs || left.name.localeCompare(right.name));
+        const chartId = `shared_bts_slots_${index}`;
         const chart = {
             id: chartId,
-            title: `Shared BTS VM Heap Size: ${vm.name} (generation ${vm.generation})`,
+            title: `Shared BTS VM Slot Memory: ${vm.name} (generation ${vm.generation})`,
             xStartTsMs: startTsMs,
             xEndTsMs: endTsMs,
             zeroBaseline: true,
-            renderMode: 'interval-bars',
-            events: chartEvents,
-            series: [
-                {
-                    name: 'BTS Accumulate',
-                    unit: 'bytes',
-                    renderMode: 'interval-bars',
-                    points: accumulatePoints,
-                },
-                {
-                    name: 'BTS RSS',
-                    unit: 'bytes',
-                    renderMode: 'line',
-                    points: rssPoints,
-                },
-            ],
+            renderMode: 'stacked-area',
+            events,
+            series,
         };
+        const gcSamples = [
+            ...new Map(vm.gcEvents
+                .map((event) => memoryTrack.samples.find((sample) => sample.tsMs >= event.tsMs && sample.tsMs <= endTsMs))
+                .filter((sample) => sample !== undefined)
+                .map((sample) => [sample.id, sample])).values(),
+        ];
         const gcAccumulateSeries = {
-            name: 'BTS Accumulate after GC',
+            name: 'BTS Accumulate after VM_GC',
             unit: 'bytes',
-            points: context.gcEvents
-                .map((event) => gcSettledTsMs(event))
-                .filter((tsMs) => tsMs >= memoryTrack.firstTsMs && tsMs <= endTsMs)
-                .map((tsMs) => ({
-                tsMs,
-                value: vmMemoryAt(context, vm, tsMs).accumulateBytes,
-            })),
+            points: gcSamples.map((sample) => ({ tsMs: sample.tsMs, value: sample.memory.accumulateBytes })),
         };
         const gcAccumulateTrend = analyzeTrend(gcAccumulateSeries, 3);
         const createdAfterTraceStart = memoryTrack.firstTsMs > context.traceStartMs + 100;
@@ -1699,7 +2686,7 @@ function buildSharedBtsVmAnalyses(context, leakEvents, issues) {
             issues.push({
                 code: 'shared_bts_accumulate_rising',
                 title: 'BTS 虚拟机 Accumulate 内存呈上涨趋势',
-                message: `BTS 虚拟机各次 GC 完成后的 Accumulate 内存呈上涨趋势，首尾稳定水位增加 ${gcAccumulateTrend.delta} bytes。`,
+                message: `BTS 虚拟机各次 VM_GC 完成后的 Accumulate 内存呈上涨趋势，首尾稳定水位增加 ${gcAccumulateTrend.delta} bytes。`,
                 confidence: 'medium',
                 instanceIds: [...vm.instanceIds].sort((left, right) => left - right),
                 vmId: vm.id,
@@ -1718,6 +2705,7 @@ function buildSharedBtsVmAnalyses(context, leakEvents, issues) {
             createdAfterTraceStart,
             destroyed: vm.destroyed,
             endRssBytes,
+            endRssSampleTsMs: lastAt(memoryTrack.samples, endTsMs)?.tsMs,
             notDestroyedIssue,
             gcAccumulateTrend,
         });
@@ -1735,17 +2723,6 @@ function sharedBtsLoadedPagesAt(context, vm, tsMs) {
             (page.btsDestroyTsMs === undefined || tsMs < page.btsDestroyTsMs));
     });
 }
-function sharedBtsLoadedPagesBeforeBtsCreate(context, vm, tsMs) {
-    if (!vm.shared || tsMs < vm.createTsMs || (vm.destroyTsMs !== undefined && tsMs >= vm.destroyTsMs)) {
-        return [];
-    }
-    return vm.instanceIds.filter((instanceId) => {
-        const page = context.pages.find((item) => item.instanceId === instanceId);
-        return (page?.btsCreateTsMs !== undefined &&
-            page.btsCreateTsMs < tsMs &&
-            (page.btsDestroyTsMs === undefined || tsMs < page.btsDestroyTsMs));
-    });
-}
 function pssForPage(context, page) {
     return (context.pssTracks.find((track) => track.upid !== undefined && track.upid === page.processUpid)?.points ??
         context.pssTracks[0]?.points ??
@@ -1754,21 +2731,65 @@ function pssForPage(context, page) {
 function poolMemoryAt(context, tsMs) {
     const btsState = [...context.poolStates]
         .filter((state) => state.name === 'bts_vm_pool_state' && state.tsMs <= tsMs)
-        .sort((a, b) => b.tsMs - a.tsMs)[0];
+        .sort((a, b) => b.tsMs - a.tsMs || b.id - a.id)[0];
     const latestMtsByPool = new Map();
-    for (const state of context.poolStates.filter((item) => item.name === 'mts_vm_pool_state' && item.tsMs <= tsMs)) {
+    const eligibleMtsStates = context.poolStates
+        .filter((item) => item.name === 'mts_vm_pool_state' && item.tsMs <= tsMs)
+        .sort((left, right) => left.tsMs - right.tsMs || left.id - right.id);
+    for (const state of eligibleMtsStates) {
         latestMtsByPool.set(state.poolInstanceId, state);
     }
-    const mts = [...latestMtsByPool.values()]
-        .filter((state) => !state.destroyed)
-        .reduce((total, state) => ({
+    const activeMtsStates = [...latestMtsByPool.values()].filter((state) => !state.destroyed);
+    const mts = activeMtsStates.reduce((total, state) => ({
         accumulateBytes: total.accumulateBytes + state.memory.accumulateBytes,
         rssBytes: total.rssBytes + state.memory.rssBytes,
     }), { accumulateBytes: 0, rssBytes: 0 });
+    const mtsPoolsByUrl = new Map();
+    for (const state of activeMtsStates) {
+        const current = mtsPoolsByUrl.get(state.url) ?? {
+            url: state.url,
+            instanceCount: 0,
+            memory: { accumulateBytes: 0, rssBytes: 0 },
+        };
+        current.instanceCount += state.instanceCount;
+        current.memory = {
+            accumulateBytes: current.memory.accumulateBytes + state.memory.accumulateBytes,
+            rssBytes: current.memory.rssBytes + state.memory.rssBytes,
+        };
+        mtsPoolsByUrl.set(state.url, current);
+    }
     return {
         bts: btsState?.memory ?? { accumulateBytes: 0, rssBytes: 0 },
         mts,
+        mtsPools: [...mtsPoolsByUrl.values()].sort((left, right) => left.url.localeCompare(right.url)),
     };
+}
+function diffMtsPoolMemory(startPools, endPools) {
+    const startByUrl = new Map(startPools.map((pool) => [pool.url, pool]));
+    const endByUrl = new Map(endPools.map((pool) => [pool.url, pool]));
+    const urls = [...new Set([...startByUrl.keys(), ...endByUrl.keys()])].sort((left, right) => left.localeCompare(right));
+    return urls.map((url) => {
+        const start = startByUrl.get(url);
+        const end = endByUrl.get(url);
+        const startInstanceCount = start?.instanceCount ?? 0;
+        const endInstanceCount = end?.instanceCount ?? 0;
+        const startAccumulateBytes = start?.memory.accumulateBytes ?? 0;
+        const endAccumulateBytes = end?.memory.accumulateBytes ?? 0;
+        const startRssBytes = start?.memory.rssBytes ?? 0;
+        const endRssBytes = end?.memory.rssBytes ?? 0;
+        return {
+            url,
+            startInstanceCount,
+            endInstanceCount,
+            instanceCountDelta: endInstanceCount - startInstanceCount,
+            startAccumulateBytes,
+            endAccumulateBytes,
+            accumulateDeltaBytes: endAccumulateBytes - startAccumulateBytes,
+            startRssBytes,
+            endRssBytes,
+            rssDeltaBytes: endRssBytes - startRssBytes,
+        };
+    });
 }
 function addIssue(issues, issue) {
     const key = `${issue.code}:${[...issue.instanceIds].sort((a, b) => a - b).join(',')}:${issue.vmId ?? ''}`;
@@ -1794,7 +2815,7 @@ function createMemoryChart(context, page, vm) {
     }
     else if (page.destroyTsMs !== undefined) {
         const destroyTsMs = page.destroyTsMs;
-        if (context.forceGc) {
+        if (context.memoryTraceEnabled) {
             const gc = firstGcAfter(context, destroyTsMs);
             endTsMs = gc === undefined ? destroyTsMs + GC_SETTLE_MS : gcSettledTsMs(gc);
         }
@@ -1895,8 +2916,10 @@ function createPageComponentChart(context, page) {
 }
 function analyzePageMetrics(context, issues) {
     const completedGroups = new Set();
+    const mtsPoolGrowthEvents = [];
     for (const page of context.pages) {
         page.analysis.componentChart = createPageComponentChart(context, page);
+        (0, graphics_memory_1.createPageGraphicCharts)(page, context.samples.get(page.instanceId) ?? [], context.traceEndMs, context.traceStartMs);
     }
     for (const page of context.pages.filter((item) => !item.preExisting)) {
         const groupKey = page.groupId ?? `page_${page.instanceId}`;
@@ -1959,20 +2982,32 @@ function analyzePageMetrics(context, issues) {
             const poolEndTsMs = Math.max(groupPage.realCreateTsMs, groupPage.destroyTsMs - 100);
             const poolEnd = poolMemoryAt(context, poolEndTsMs);
             const mtsPoolDeltaBytes = poolEnd.mts.rssBytes - poolStart.mts.rssBytes;
+            const pools = diffMtsPoolMemory(poolStart.mtsPools, poolEnd.mtsPools);
             groupPage.analysis.mtsPool = {
                 mtsPoolDeltaBytes,
                 startTsMs: groupPage.realCreateTsMs,
                 endTsMs: poolEndTsMs,
                 confidence: 'high',
+                pools,
             };
             if (mtsPoolDeltaBytes > MTS_POOL_GROWTH_BYTES) {
+                const poolUrls = pools.filter((pool) => pool.rssDeltaBytes > 0).map((pool) => pool.url);
                 addIssue(issues, {
                     code: 'mts_pool_growth',
                     title: 'MTS 虚拟机缓存池增长过多',
-                    message: `页面生命期内 MTS VM Pool RSS 增长 ${mtsPoolDeltaBytes} bytes，超过 3 MiB。`,
+                    message: `页面生命期内 MTS VM Pool RSS 增长 ${mtsPoolDeltaBytes} bytes，超过 3 MiB。归属：${poolUrls.join(', ') || 'Unknown URL'}。`,
                     confidence: 'high',
                     instanceIds: [groupPage.instanceId],
                     valueBytes: mtsPoolDeltaBytes,
+                    poolUrls,
+                });
+                mtsPoolGrowthEvents.push({
+                    id: `mts_pool_growth_${groupPage.instanceId}_${Math.round(poolEndTsMs)}`,
+                    instanceId: groupPage.instanceId,
+                    startTsMs: groupPage.realCreateTsMs,
+                    endTsMs: poolEndTsMs,
+                    totalRssDeltaBytes: mtsPoolDeltaBytes,
+                    pools,
                 });
             }
         }
@@ -1985,7 +3020,7 @@ function analyzePageMetrics(context, issues) {
                 .sort((a, b) => a.realCreateTsMs - b.realCreateTsMs)[0];
             const nextCreateTsMs = nextPage?.realCreateTsMs ?? Number.POSITIVE_INFINITY;
             let observationStartTsMs = destroyTsMs;
-            if (context.forceGc) {
+            if (context.memoryTraceEnabled) {
                 const gc = firstGcAfter(context, destroyTsMs);
                 if (gc === undefined) {
                     for (const groupPage of groupPages) {
@@ -2018,7 +3053,7 @@ function analyzePageMetrics(context, issues) {
             }
             const lowestBytes = lowestPoint.value;
             const deltaBytes = lowestBytes - baselinePoint.value;
-            const confidence = context.forceGc ? (deltaBytes < 0 ? 'low' : 'high') : 'low';
+            const confidence = context.memoryTraceEnabled ? (deltaBytes < 0 ? 'low' : 'high') : 'low';
             let message = '';
             if (deltaBytes < 0) {
                 message = '页面退出后 PSS 低于页面创建前水位，存在其它内存下降因素。';
@@ -2027,7 +3062,7 @@ function analyzePageMetrics(context, issues) {
                 message = '页面创建并销毁后 PSS 上涨不明显，内存泄漏概率较低。';
             }
             else {
-                message = context.forceGc
+                message = context.memoryTraceEnabled
                     ? '页面退出并完成 GC 后 PSS 仍有明显上涨。'
                     : '页面退出后 PSS 仍有上涨；未开启强制 GC，仅作为低置信度趋势参考。';
             }
@@ -2040,7 +3075,7 @@ function analyzePageMetrics(context, issues) {
                 observationStartTsMs,
                 observationEndTsMs,
                 confidence,
-                forcedGc: context.forceGc,
+                forcedGc: context.memoryTraceEnabled,
                 message,
             };
             for (const groupPage of groupPages) {
@@ -2065,162 +3100,39 @@ function analyzePageMetrics(context, issues) {
             page.analysis.notes.push('该页面未使用共享 BTS 虚拟机。');
         }
     }
+    return mtsPoolGrowthEvents;
 }
-function findSnapshotPairs(context, event, vm) {
-    const snapshots = context.snapshots.filter((snapshot) => snapshot.assignedVmId === vm.id);
-    const vmPages = context.pages.filter((page) => vm.instanceIds.includes(page.instanceId));
-    const pre = snapshots
-        .filter((snapshot) => {
-        if (snapshot.willTsMs >= event.gcEndTsMs) {
-            return false;
-        }
-        const created = vmPages.filter((page) => page.btsCreateTsMs !== undefined &&
-            page.btsCreateTsMs >= snapshot.willTsMs &&
-            page.btsCreateTsMs <= event.gcEndTsMs);
-        return created.every((page) => event.instanceIds.includes(page.instanceId));
-    })
-        .sort((a, b) => b.willTsMs - a.willTsMs)[0];
-    const post = snapshots
-        .filter((snapshot) => {
-        if (snapshot.willTsMs <= event.gcEndTsMs) {
-            return false;
-        }
-        return !vmPages.some((page) => page.btsCreateTsMs !== undefined &&
-            page.btsCreateTsMs >= event.gcEndTsMs &&
-            page.btsCreateTsMs <= snapshot.willTsMs);
-    })
-        .sort((a, b) => a.willTsMs - b.willTsMs)[0];
-    event.preSnapshotId = pre?.snapshotId;
-    event.postSnapshotId = post?.snapshotId;
-    event.analysable = pre !== undefined && post !== undefined;
-}
-function analyzeSharedBtsLeaks(context, issues) {
-    if (!context.forceGc) {
-        return { events: [], analysable: [] };
-    }
-    const events = [];
-    const processedCycles = new Set();
-    for (const vm of context.vms.filter((item) => item.kind === 'bts' && item.shared && item.supportsMemory)) {
-        const vmPages = context.pages.filter((page) => vm.instanceIds.includes(page.instanceId));
-        const createPages = vmPages
-            .filter((page) => page.btsCreateTsMs !== undefined)
-            .sort((a, b) => b.btsCreateTsMs - a.btsCreateTsMs);
-        for (const gcEvent of context.gcEvents) {
-            const gcTsMs = gcEvent.endTsMs;
-            const gcEndTsMs = gcSettledTsMs(gcEvent);
-            if (gcEndTsMs > context.traceEndMs) {
-                continue;
-            }
-            const endSet = sharedBtsLoadedPagesAt(context, vm, gcEndTsMs);
-            const beginPage = createPages.find((page) => page.btsCreateTsMs < gcTsMs &&
-                sameNumberSet(sharedBtsLoadedPagesBeforeBtsCreate(context, vm, page.btsCreateTsMs), endSet));
-            if (!beginPage) {
-                continue;
-            }
-            const instanceIds = vmPages
-                .filter((page) => page.btsCreateTsMs !== undefined &&
-                page.btsDestroyTsMs !== undefined &&
-                page.btsCreateTsMs >= beginPage.btsCreateTsMs &&
-                page.btsDestroyTsMs <= gcEndTsMs)
-                .map((page) => page.instanceId)
-                .sort((a, b) => a - b);
-            if (instanceIds.length === 0) {
-                continue;
-            }
-            const cycleKey = `${vm.id}:${instanceIds.join(',')}`;
-            if (processedCycles.has(cycleKey)) {
-                continue;
-            }
-            processedCycles.add(cycleKey);
-            const beginMemory = vmMemoryAt(context, vm, beginPage.btsCreateTsMs);
-            const endMemory = vmMemoryAt(context, vm, gcEndTsMs);
-            const accumulateDeltaBytes = endMemory.accumulateBytes - beginMemory.accumulateBytes;
-            const rssDeltaBytes = endMemory.rssBytes - beginMemory.rssBytes;
-            const issue = accumulateDeltaBytes >= SHARED_BTS_LEAK_BYTES;
-            const leakEvent = {
-                id: `${vm.id}_${Math.round(gcTsMs)}`,
-                vmId: vm.id,
-                instanceIds,
-                beginTsMs: beginPage.btsCreateTsMs,
-                gcTsMs,
-                gcEndTsMs,
-                accumulateDeltaBytes,
-                rssDeltaBytes,
-                confidence: 'medium',
-                issue,
-                analysable: false,
-            };
-            findSnapshotPairs(context, leakEvent, vm);
-            events.push(leakEvent);
-            for (const instanceId of instanceIds) {
-                context.pages.find((page) => page.instanceId === instanceId)?.analysis.sharedBtsLeaks.push(leakEvent);
-            }
-            if (issue) {
-                addIssue(issues, {
-                    code: 'shared_bts_possible_leak',
-                    title: '共享 BTS 虚拟机可能存在内存泄漏',
-                    message: `页面退出并完成 GC 后，共享 BTS Accumulate 增长 ${accumulateDeltaBytes} bytes。`,
-                    confidence: 'medium',
-                    instanceIds,
-                    vmId: vm.id,
-                    valueBytes: accumulateDeltaBytes,
-                });
-            }
-        }
-    }
-    const singlePageIssueEvents = events.filter((event) => event.issue && event.instanceIds.length === 1);
-    const byUrl = new Map();
-    for (const event of singlePageIssueEvents) {
-        const page = context.pages.find((item) => item.instanceId === event.instanceIds[0]);
-        if (!page?.url || page.repeatedFocusTotal === undefined) {
+function buildResidualAnalyses(context) {
+    const analyses = [];
+    for (const page of context.pages) {
+        if (!page.selected || page.btsVmId === undefined || page.btsSlot === undefined)
             continue;
-        }
-        const current = byUrl.get(page.url) ?? [];
-        current.push(event);
-        byUrl.set(page.url, current);
-    }
-    for (const [url, urlEvents] of byUrl) {
-        urlEvents.sort((a, b) => a.beginTsMs - b.beginTsMs);
-        const first = urlEvents[0];
-        if (!first) {
+        const snapshots = context.snapshots.filter((snapshot) => snapshot.kind === 'bts_residual' && snapshot.instanceId === page.instanceId);
+        if (snapshots.length === 0 && page.btsDestroyTsMs === undefined)
             continue;
-        }
-        const allPageRuns = context.pages
-            .filter((page) => page.url === url && page.repeatedFocusTotal !== undefined)
-            .sort((a, b) => a.realCreateTsMs - b.realCreateTsMs);
-        const allEvents = allPageRuns
-            .map((page) => events.find((event) => event.instanceIds.length === 1 && event.instanceIds[0] === page.instanceId))
-            .filter((event) => event !== undefined);
-        const firstDominates = allEvents.length > 1 &&
-            first.issue &&
-            allEvents
-                .slice(1)
-                .every((event) => Math.abs(first.accumulateDeltaBytes) >= 10 * Math.abs(event.accumulateDeltaBytes));
-        if (firstDominates) {
-            addIssue(issues, {
-                code: 'shared_bts_first_load_leak',
-                title: '共享 BTS 首次加载泄漏',
-                message: `页面 ${url} 首次加载后的 Accumulate 增量为 ${first.accumulateDeltaBytes} bytes，至少是后续每次的 10 倍。`,
-                confidence: 'high',
-                instanceIds: first.instanceIds,
-                vmId: first.vmId,
-                valueBytes: first.accumulateDeltaBytes,
-            });
-        }
-        else if (allEvents.length === allPageRuns.length && allEvents.every((event) => event.issue)) {
-            addIssue(issues, {
-                code: 'shared_bts_continuous_leak',
-                title: '共享 BTS 连续泄漏',
-                message: `页面 ${url} 每次加载后均出现 Accumulate 增长：${allEvents
-                    .map((event) => event.accumulateDeltaBytes)
-                    .join(', ')} bytes。`,
-                confidence: 'high',
-                instanceIds: allEvents.flatMap((event) => event.instanceIds),
-                vmId: first.vmId,
-            });
-        }
+        const id = `${page.btsVmId}_instance_${page.instanceId}_slot_${page.btsSlot}`;
+        const gaps = snapshots.flatMap((snapshot) => (snapshot.identityError ? [snapshot.identityError] : []));
+        if (snapshots.length === 0)
+            gaps.push('没有该销毁页面的 residual 快照，无法分析对象残留。');
+        if (!isBtsPageSlot(page.btsSlot))
+            gaps.push('非页面专用 slot，无法归因到单页。');
+        const analysis = {
+            id,
+            vmId: page.btsVmId,
+            instanceId: page.instanceId,
+            slotId: page.btsSlot,
+            destroyTsMs: page.btsDestroyTsMs,
+            snapshotIds: snapshots.map((snapshot) => snapshot.snapshotId),
+            tailComplete: false,
+            status: gaps.length ? 'insufficient' : 'pending',
+            gaps,
+            findings: [],
+            reportAnchor: `residual-instance-${page.instanceId}`,
+        };
+        analyses.push(analysis);
+        page.analysis.residualAnalysisId = id;
     }
-    return { events, analysable: events.filter((event) => event.issue && event.analysable) };
+    return analyses;
 }
 function createScenarioTrend(context, page, options) {
     if (options.scenario !== 'scroll' || options.startTsMs === undefined || options.endTsMs === undefined) {
@@ -2321,15 +3233,11 @@ async function loadMemoryData(traceQuery, options) {
     const traceArgs = new Map(traceBeginRows.map((row) => [toString(row['flat_key']), toString(row['display_value'])]));
     const memoryTraceEnabled = traceBegin !== undefined &&
         ['1', 'true'].includes((traceArgs.get('debug.enable_memory_trace') ?? '').toLowerCase());
-    const forceGc = ['1', 'true'].includes((traceArgs.get('debug.memory_trace_force_gc') ?? '').toLowerCase());
     const pages = buildPages(events, trackData.tracks, trackData.samples, bounds.startMs, bounds.endMs, options);
     const vms = buildVms(events, pages, bounds.startMs);
     const warnings = [];
     warnings.push(...assignBtsMemoryTracks(vms, btsMemoryTracks, bounds.endMs));
     classifyPages(pages, bounds.endMs);
-    if (!forceGc) {
-        warnings.push('当前 Trace 未开启 memory_trace_force_gc，页面退出后的回落分析仅为低置信度参考。');
-    }
     if ((options.url !== undefined || options.instanceId !== undefined) && !pages.some((page) => page.selected)) {
         warnings.push('Trace 中没有找到与用户指定 URL 或 instance_id 匹配的页面。');
     }
@@ -2353,14 +3261,13 @@ async function loadMemoryData(traceQuery, options) {
         traceStartMs: bounds.startMs,
         traceEndMs: bounds.endMs,
         memoryTraceEnabled,
-        forceGc,
         events,
         tracks: trackData.tracks,
         samples: trackData.samples,
         btsMemoryTracks,
         pages,
         vms,
-        snapshots: buildSnapshots(events, vms),
+        snapshots: buildSnapshots(events, vms, pages, btsMemoryTracks),
         gcEvents: events.filter((event) => event.name === 'RunGC'),
         pssTracks,
         poolStates,
@@ -2372,7 +3279,21 @@ async function queryVMMemory(traceQuery, request) {
     const vm = request.kind === 'mts'
         ? context.vms.find((item) => item.kind === 'mts' && item.instanceIds.includes(request.instanceId ?? -1))
         : context.vms.find((item) => item.kind === 'bts' && item.name === request.vmName && item.generation === (request.generation ?? 0));
-    return vm ? vmMemoryAt(context, vm, request.tsMs) : { accumulateBytes: 0, rssBytes: 0 };
+    if (!vm?.supportsMemory || request.tsMs < vm.createTsMs || request.tsMs > (vm.destroyTsMs ?? context.traceEndMs)) {
+        return {
+            accumulateBytes: 0,
+            rssBytes: 0,
+            available: false,
+            reason: 'VM 不存在、不支持内存上报或查询时间不在生命周期内。',
+        };
+    }
+    const sample = vm.kind === 'mts'
+        ? memorySampleAt(context, vm.instanceIds[0] ?? -1, request.tsMs)
+        : lastAt(context.btsMemoryTracks.get(vm.memoryTrackId ?? -1)?.samples ?? [], request.tsMs);
+    const memory = sample && ('memory' in sample ? sample.memory : sample.mts);
+    return memory && sample
+        ? { ...memory, available: true, sampleId: sample.id, sampleTsMs: sample.tsMs }
+        : { accumulateBytes: 0, rssBytes: 0, available: false, reason: '没有可用的源样本。' };
 }
 async function querySharedBtsLoadedPages(traceQuery, vmName, generation, tsMs) {
     const context = await loadMemoryData(traceQuery, {});
@@ -2380,14 +3301,40 @@ async function querySharedBtsLoadedPages(traceQuery, vmName, generation, tsMs) {
     return vm ? sharedBtsLoadedPagesAt(context, vm, tsMs) : [];
 }
 async function queryMemoryAnalysis(traceQuery, options = {}) {
-    const context = await loadMemoryData(traceQuery, options);
+    const [context, { instances: metadata }] = await Promise.all([
+        loadMemoryData(traceQuery, options),
+        (0, query_page_metadata_1.queryPageMetadata)(traceQuery),
+    ]);
+    const metadataByProcess = new Map(metadata
+        .filter((instance) => instance.upid !== null)
+        .map((instance) => [`${instance.upid}:${instance.instance_id}`, instance.metadata]));
+    // Pages without a process counter may still have an unambiguous lifecycle process.
+    const eventProcesses = new Map();
+    for (const event of context.events) {
+        if (event.instanceId === undefined || event.upid === undefined)
+            continue;
+        const processes = eventProcesses.get(event.instanceId) ?? new Set();
+        processes.add(event.upid);
+        eventProcesses.set(event.instanceId, processes);
+    }
+    for (const page of context.pages) {
+        const processes = eventProcesses.get(page.instanceId);
+        const upid = page.processUpid ?? (processes?.size === 1 ? processes.values().next().value : undefined);
+        if (upid === undefined)
+            continue;
+        if (page.processUpid === undefined)
+            page.resourceProcessUpid = upid;
+        const fields = metadataByProcess.get(`${upid}:${page.instanceId}`);
+        if (fields)
+            page.metadata = fields;
+    }
     const processUpids = [
         ...new Set([...context.tracks.values()].map((track) => track.upid).filter((upid) => upid !== undefined)),
     ];
     if (!context.memoryTraceEnabled) {
         const error = 'Trace 未开启内存数据采集。请升级 Lynx 并在录制时启用 enable_memory_trace。';
         return {
-            schemaVersion: 2,
+            schemaVersion: 4,
             valid: false,
             error,
             options,
@@ -2395,16 +3342,15 @@ async function queryMemoryAnalysis(traceQuery, options = {}) {
                 startTsMs: context.traceStartMs,
                 endTsMs: context.traceEndMs,
                 memoryTraceEnabled: false,
-                forceGc: context.forceGc,
                 processUpids,
             },
             pages: context.pages,
             vms: context.vms,
             snapshots: context.snapshots,
-            sharedBtsHeapCharts: [],
+            mtsPoolGrowthEvents: [],
+            sharedBtsSlotCharts: [],
             sharedBtsVmAnalyses: [],
-            sharedBtsLeakEvents: [],
-            analysableLeakEvents: [],
+            residualAnalyses: [],
             issues: [],
             warnings: context.warnings,
             summary: {
@@ -2415,6 +3361,9 @@ async function queryMemoryAnalysis(traceQuery, options = {}) {
                 issueCount: 0,
                 selectedInstanceIds: [],
                 conclusion: error,
+                confirmedLeakPageCount: 0,
+                suspectedPageCount: 0,
+                incompletePageCount: 0,
             },
         };
     }
@@ -2423,9 +3372,34 @@ async function queryMemoryAnalysis(traceQuery, options = {}) {
         context.warnings.push('所有 BTS 虚拟机均没有可用的 bts_vm_acc_* 内存轨道，或 VM 类型不支持内存上报。');
     }
     const issues = [];
-    analyzePageMetrics(context, issues);
-    const leakAnalysis = analyzeSharedBtsLeaks(context, issues);
-    const sharedBtsVmAnalysis = buildSharedBtsVmAnalyses(context, leakAnalysis.events, issues);
+    const mtsPoolGrowthEvents = analyzePageMetrics(context, issues);
+    const kryptonAnalyses = await (0, graphics_memory_1.queryKryptonCharts)(traceQuery, context.traceStartMs, context.traceEndMs, context.pages);
+    for (const group of kryptonAnalyses) {
+        const graphicPages = context.pages.filter((page) => page.selected &&
+            page.analysis.graphicMemoryChart &&
+            group.processUpid !== undefined &&
+            page.processUpid === group.processUpid);
+        const events = context.events.flatMap((event) => {
+            const page = graphicPages.find((p) => p.instanceId === event.instanceId);
+            if (!page || !['LynxShell::Create', 'LynxShell::~LynxShell'].includes(event.name))
+                return [];
+            return [
+                {
+                    sliceId: event.id,
+                    name: event.name,
+                    tsMs: event.name === 'LynxShell::Create' ? event.tsMs : event.endTsMs,
+                    instanceId: page.instanceId,
+                    url: page.url,
+                    btsVmName: page.btsVmName,
+                    renderMode: 'bubble',
+                },
+            ];
+        });
+        group.memoryChart.events = events;
+        group.countChart.events = events;
+    }
+    const residualAnalyses = buildResidualAnalyses(context);
+    const sharedBtsVmAnalysis = buildSharedBtsVmAnalyses(context, issues);
     for (const page of context.pages.filter((item) => item.selected)) {
         createScenarioTrend(context, page, options);
     }
@@ -2437,23 +3411,23 @@ async function queryMemoryAnalysis(traceQuery, options = {}) {
         ? `发现 ${relevantIssues.length} 个与目标页面相关的内存 issue，请查看 HTML 报告中的高亮结论。`
         : '未发现规则命中的高或中置信度内存问题，请结合 HTML 报告检查完整数据。';
     return {
-        schemaVersion: 2,
+        schemaVersion: 4,
         valid: true,
         options,
         trace: {
             startTsMs: context.traceStartMs,
             endTsMs: context.traceEndMs,
             memoryTraceEnabled: true,
-            forceGc: context.forceGc,
             processUpids,
         },
         pages: context.pages,
         vms: context.vms,
         snapshots: context.snapshots,
-        sharedBtsHeapCharts: sharedBtsVmAnalysis.charts,
+        mtsPoolGrowthEvents,
+        sharedBtsSlotCharts: sharedBtsVmAnalysis.charts,
+        kryptonAnalyses,
         sharedBtsVmAnalyses: sharedBtsVmAnalysis.analyses,
-        sharedBtsLeakEvents: leakAnalysis.events,
-        analysableLeakEvents: leakAnalysis.analysable,
+        residualAnalyses,
         issues,
         warnings: context.warnings,
         summary: {
@@ -2464,6 +3438,9 @@ async function queryMemoryAnalysis(traceQuery, options = {}) {
             issueCount: issues.length,
             selectedInstanceIds,
             conclusion,
+            confirmedLeakPageCount: 0,
+            suspectedPageCount: 0,
+            incompletePageCount: residualAnalyses.length,
         },
     };
 }
@@ -2474,6 +3451,7 @@ async function queryMemoryAnalysis(traceQuery, options = {}) {
 /***/ 1919
 (__unused_webpack_module, exports, __webpack_require__) {
 
+"use strict";
 
 // Copyright 2026 The Lynx Authors. All rights reserved.
 // Licensed under the Apache License Version 2.0 that can be found in the
@@ -2513,6 +3491,7 @@ var __importStar = (this && this.__importStar) || (function () {
 })();
 Object.defineProperty(exports, "__esModule", ({ value: true }));
 exports.extractMemorySnapshot = extractMemorySnapshot;
+const crypto_1 = __webpack_require__(6982);
 const fs = __importStar(__webpack_require__(9896));
 const path = __importStar(__webpack_require__(6928));
 function escapeSqlLiteral(value) {
@@ -2526,6 +3505,8 @@ async function extractMemorySnapshot(traceQuery, snapshotId, outputPath) {
     const escapedSnapshotId = escapeSqlLiteral(snapshotId);
     const metadataRows = await traceQuery.query(`
     SELECT
+      COUNT(DISTINCT s.id) capture_count,
+      MAX(CASE WHEN a.flat_key = 'debug.id' THEN a.display_value END) scope_id,
       MAX(CASE WHEN a.flat_key = 'debug.total_length' THEN a.display_value END) total_length,
       MAX(CASE WHEN a.flat_key = 'debug.chunk_count' THEN a.display_value END) chunk_count
     FROM slice s
@@ -2540,6 +3521,11 @@ async function extractMemorySnapshot(traceQuery, snapshotId, outputPath) {
       )
   `);
     const metadata = metadataRows[0];
+    if (toNumber(metadata?.['capture_count']) !== 1) {
+        throw new Error(`Snapshot ID must identify exactly one capture: ${snapshotId}`);
+    }
+    if (!metadata?.['scope_id'])
+        throw new Error(`Snapshot capture has no scope ID: ${snapshotId}`);
     const declaredLength = toNumber(metadata?.['total_length']);
     const declaredChunkCount = toNumber(metadata?.['chunk_count']);
     if (declaredChunkCount === 0) {
@@ -2547,9 +3533,10 @@ async function extractMemorySnapshot(traceQuery, snapshotId, outputPath) {
     }
     const chunkRows = await traceQuery.query(`
     SELECT
-      CAST(chunk_index.string_value AS INT) chunk_index,
-      CAST(COALESCE(chunk_offset.string_value, '0') AS INT) chunk_offset,
+      CAST(COALESCE(chunk_index.int_value, chunk_index.string_value) AS INT) chunk_index,
+      CAST(COALESCE(chunk_offset.int_value, chunk_offset.string_value) AS INT) chunk_offset,
       content.string_value content
+      , scope.display_value scope_id
     FROM slice s
     JOIN args snapshot_arg
       ON snapshot_arg.arg_set_id = s.arg_set_id
@@ -2563,16 +3550,42 @@ async function extractMemorySnapshot(traceQuery, snapshotId, outputPath) {
     JOIN args content
       ON content.arg_set_id = s.arg_set_id
       AND content.flat_key = 'debug.content'
+    LEFT JOIN args scope
+      ON scope.arg_set_id = s.arg_set_id AND scope.flat_key = 'debug.id'
     WHERE s.name = 'snapshot_chunk'
       AND snapshot_arg.string_value = '${escapedSnapshotId}'
-    ORDER BY CAST(chunk_index.string_value AS INT), CAST(COALESCE(chunk_offset.string_value, '0') AS INT)
+    ORDER BY chunk_index, chunk_offset
   `);
     if (chunkRows.length !== declaredChunkCount) {
         throw new Error(`Snapshot chunk count mismatch for ${snapshotId}: expected ${declaredChunkCount}, got ${chunkRows.length}`);
     }
-    const content = chunkRows.map((row) => String(row['content'] ?? '')).join('');
-    if (content.length !== declaredLength) {
-        throw new Error(`Snapshot length mismatch for ${snapshotId}: expected ${declaredLength}, got ${content.length}`);
+    let byteOffset = 0;
+    const content = chunkRows
+        .map((row, index) => {
+        if (row['scope_id'] !== metadata?.['scope_id'])
+            throw new Error(`Snapshot chunk scope mismatch: ${snapshotId}`);
+        if (row['chunk_index'] === null ||
+            row['chunk_index'] === undefined ||
+            toNumber(row['chunk_index']) !== index ||
+            (row['chunk_offset'] !== null &&
+                row['chunk_offset'] !== undefined &&
+                toNumber(row['chunk_offset']) !== byteOffset)) {
+            throw new Error(`Snapshot chunk index or byte offset mismatch for ${snapshotId}, chunk ${index}`);
+        }
+        const chunk = String(row['content'] ?? '');
+        byteOffset += Buffer.byteLength(chunk, 'utf8');
+        return chunk;
+    })
+        .join('');
+    if (byteOffset !== declaredLength) {
+        throw new Error(`Snapshot length mismatch for ${snapshotId}: expected ${declaredLength}, got ${byteOffset}`);
+    }
+    const parsed = JSON.parse(content);
+    if (!parsed.snapshot?.meta ||
+        !Array.isArray(parsed.nodes) ||
+        !Array.isArray(parsed.edges) ||
+        !Array.isArray(parsed.strings)) {
+        throw new Error(`Invalid heap snapshot structure: ${snapshotId}`);
     }
     const resolvedOutputPath = path.resolve(outputPath);
     fs.mkdirSync(path.dirname(resolvedOutputPath), { recursive: true });
@@ -2581,7 +3594,8 @@ async function extractMemorySnapshot(traceQuery, snapshotId, outputPath) {
         snapshotId,
         outputPath: resolvedOutputPath,
         chunkCount: chunkRows.length,
-        totalLength: content.length,
+        totalLength: byteOffset,
+        sha256: (0, crypto_1.createHash)('sha256').update(content).digest('hex'),
     };
 }
 //# sourceMappingURL=query_memory_snapshot.js.map
@@ -2591,6 +3605,7 @@ async function extractMemorySnapshot(traceQuery, snapshotId, outputPath) {
 /***/ 2926
 (__unused_webpack_module, exports, __webpack_require__) {
 
+"use strict";
 
 // Copyright 2026 The Lynx Authors. All rights reserved.
 // Licensed under the Apache License Version 2.0 that can be found in the
@@ -2925,9 +3940,142 @@ function getBundleFromUrl(url) {
 
 /***/ },
 
+/***/ 8962
+(__unused_webpack_module, exports, __webpack_require__) {
+
+"use strict";
+
+// Copyright 2026 The Lynx Authors. All rights reserved.
+// Licensed under the Apache License Version 2.0.
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.queryPageMetadata = queryPageMetadata;
+const page_metadata_1 = __webpack_require__(5488);
+const geckoKeys = ['gecko_channel', 'gecko_bundle', 'res_version'];
+/** Inventory and merge repeated observations within the same page instance and process. */
+async function queryPageMetadata(trace, explicit) {
+    if (explicit &&
+        ![explicit.gecko_channel, explicit.gecko_bundle, explicit.res_version].every((v) => typeof v === 'string' && v.trim())) {
+        throw new Error('A Gecko tuple requires three nonempty strings.');
+    }
+    if (explicit?.instance_id !== undefined && !/^\d+$/.test(explicit.instance_id))
+        throw new Error('Invalid explicit instance ID.');
+    const keys = ['instance_id', 'url', ...page_metadata_1.PAGE_METADATA_FIELDS];
+    // Keep identifiers in SQLite TEXT; a Gecko version can exceed Number.MAX_SAFE_INTEGER.
+    const fields = keys.map((k) => `MAX(CASE WHEN a.key IN ('${k}', 'debug.${k}', 'args.${k}') THEN a.display_value END) AS ${k}`);
+    const rows = await trace.query(`
+    SELECT s.id AS slice_id, s.track_id, CAST(s.ts AS TEXT) AS ts_ns, COALESCE(t.upid, pt.upid) AS upid, ${fields.join(', ')}
+    FROM slice s LEFT JOIN args a ON a.arg_set_id = s.arg_set_id
+    LEFT JOIN thread_track tt ON tt.id = s.track_id LEFT JOIN thread t ON t.utid = tt.utid
+    LEFT JOIN process_track pt ON pt.id = s.track_id
+    WHERE s.name = 'LynxPageMetadata' GROUP BY s.id ORDER BY s.ts, s.id`);
+    const events = rows.map((row) => ({
+        slice_id: Number(row['slice_id']),
+        track_id: Number(row['track_id']),
+        ts_ns: String(row['ts_ns']),
+        upid: row['upid'] === null || row['upid'] === undefined ? null : Number(row['upid']),
+        ...Object.fromEntries(keys.map((k) => [k, row[k]?.toString().trim() ?? ''])),
+    }));
+    const pages = new Map();
+    const resources = new Map();
+    function resource(tuple) {
+        const key = (0, page_metadata_1.geckoTupleKey)(tuple);
+        const existing = resources.get(key);
+        if (existing)
+            return existing;
+        const { gecko_channel, gecko_bundle, res_version } = tuple;
+        const entry = { gecko_channel, gecko_bundle, res_version, slice_ids: [] };
+        resources.set(key, entry);
+        return entry;
+    }
+    function addCompleteEvent(event) {
+        if (geckoKeys.every((key) => event[key]))
+            resource(event).slice_ids.push(event.slice_id);
+    }
+    for (const event of events) {
+        if (!event.instance_id) {
+            addCompleteEvent(event);
+            continue;
+        }
+        const key = JSON.stringify([event.upid, event.upid === null ? event.track_id : null, event.instance_id]);
+        const page = pages.get(key);
+        if (page)
+            page.push(event);
+        else
+            pages.set(key, [event]);
+    }
+    const instances = [...pages.values()].map((page) => {
+        const metadata = {};
+        for (const event of page) {
+            for (const key of page_metadata_1.PAGE_METADATA_FIELDS) {
+                const value = event[key];
+                if (!value)
+                    continue;
+                const previous = metadata[key];
+                metadata[key] = previous === undefined || previous === value ? value : null;
+            }
+        }
+        const missing = geckoKeys.filter((key) => metadata[key] === undefined);
+        const conflicts = geckoKeys.filter((key) => metadata[key] === null);
+        const { gecko_channel, gecko_bundle, res_version } = metadata;
+        if (gecko_channel && gecko_bundle && res_version) {
+            const result = resource({ gecko_channel, gecko_bundle, res_version });
+            for (const event of page) {
+                if (geckoKeys.some((key) => event[key]))
+                    result.slice_ids.push(event.slice_id);
+            }
+        }
+        else if (conflicts.length) {
+            // Multiple releases may be present. Only a tuple observed together is unambiguous.
+            page.forEach(addCompleteEvent);
+        }
+        const { upid, track_id, instance_id } = page[0];
+        return {
+            upid,
+            ...(upid === null ? { track_id } : {}),
+            instance_id,
+            slice_ids: page.map((e) => e.slice_id),
+            missing_fields: missing,
+            conflicting_fields: conflicts,
+            metadata,
+        };
+    });
+    if (explicit) {
+        const row = resource({
+            gecko_channel: explicit.gecko_channel.trim(),
+            gecko_bundle: explicit.gecko_bundle.trim(),
+            res_version: explicit.res_version.trim(),
+        });
+        row.explicit = true;
+        if (explicit.instance_id !== undefined)
+            row.requested_instance_id = explicit.instance_id;
+    }
+    const eventsBySlice = new Map(events.map((event) => [event.slice_id, event]));
+    return {
+        events,
+        instances,
+        resources: [...resources.values()].map((entry) => {
+            const scopes = new Map();
+            for (const slice of entry.slice_ids) {
+                const event = eventsBySlice.get(slice);
+                if (!event || event.upid === null || !/^\d+$/.test(event.instance_id))
+                    continue;
+                const instanceId = Number(event.instance_id);
+                if (!Number.isSafeInteger(instanceId))
+                    continue;
+                scopes.set(`${event.upid}:${instanceId}`, { instanceId, processUpid: event.upid });
+            }
+            return { ...entry, instances: [...scopes.values()] };
+        }),
+    };
+}
+//# sourceMappingURL=query_page_metadata.js.map
+
+/***/ },
+
 /***/ 7100
 (__unused_webpack_module, exports) {
 
+"use strict";
 
 // Copyright 2026 The Lynx Authors. All rights reserved.
 // Licensed under the Apache License Version 2.0 that can be found in the
@@ -2972,6 +4120,7 @@ async function queryPipelineIds(traceQuery, instance_id) {
 /***/ 9263
 (__unused_webpack_module, exports, __webpack_require__) {
 
+"use strict";
 
 // Copyright 2026 The Lynx Authors. All rights reserved.
 // Licensed under the Apache License Version 2.0 that can be found in the
@@ -3190,6 +4339,7 @@ function lynxUpdateEvent(eventName) {
 /***/ 6778
 (__unused_webpack_module, exports) {
 
+"use strict";
 
 // Copyright 2026 The Lynx Authors. All rights reserved.
 // Licensed under the Apache License Version 2.0 that can be found in the
@@ -3241,6 +4391,7 @@ async function queryThreads(traceQuery, lynxThreadOnly = true) {
 /***/ 2220
 (__unused_webpack_module, exports, __webpack_require__) {
 
+"use strict";
 
 // Copyright 2026 The Lynx Authors. All rights reserved.
 // Licensed under the Apache License Version 2.0 that can be found in the
@@ -3248,10 +4399,9 @@ async function queryThreads(traceQuery, lynxThreadOnly = true) {
 Object.defineProperty(exports, "__esModule", ({ value: true }));
 exports.queryTraceMetadata = queryTraceMetadata;
 const constant_1 = __webpack_require__(7309);
+const query_trace_platform_1 = __webpack_require__(3002);
 async function queryTraceMetadata(traceQuery) {
     const infoSQL = ` SELECT
-  MAX(CASE WHEN name = 'system_name' THEN str_value END) AS system_name,
-  MAX(CASE WHEN name = 'system_machine' THEN str_value END) AS system_machine,
   MAX(CASE WHEN name = 'android_device_manufacturer' THEN str_value END) AS android_device_manufacturer,
   MAX(CASE WHEN name = 'android_ram_model' THEN str_value END) AS android_ram_model,
   MAX(CASE WHEN name = 'tracing_started_ns' THEN int_value END) AS tracing_started_ns,
@@ -3267,22 +4417,27 @@ async function queryTraceMetadata(traceQuery) {
         if (!info) {
             return {};
         }
-        if (info['system_name'] === 'Linux') {
-            baseInfo['os'] = 'Android';
+        const capture = await (0, query_trace_platform_1.queryTracePlatform)(traceQuery);
+        const machine = capture.evidence.find((fact) => fact.key === 'system_machine')?.value;
+        const labels = {
+            android: 'Android',
+            ios: machine?.match(/^(iPhone|iPad|iPod)/)?.[0] ?? 'iOS',
+            macos: 'Mac',
+            harmony: 'HarmonyOS',
+            windows: 'Windows',
+            tvos: 'tvOS',
+        };
+        baseInfo['os'] = capture.platform
+            ? labels[capture.platform]
+            : capture.status === 'conflict'
+                ? 'Conflicting'
+                : 'Unknown';
+        if (capture.platform === 'android') {
             baseInfo['device_manufacturer'] = info['android_device_manufacturer'];
             baseInfo['ram_model'] = info['android_ram_model'];
         }
-        else if (info['system_name'] === 'Darwin') {
-            const system_machine = info['system_machine'];
-            baseInfo['os'] = system_machine.indexOf('iPhone') !== -1 ? 'iPhone' : 'Mac';
-            baseInfo['system_machine'] = system_machine;
-        }
-        else if (info['system_name'] === 'HarmonyOS') {
-            baseInfo['os'] = info['system_name'];
-        }
-        else {
-            baseInfo['os'] = 'Windows';
-        }
+        else if (machine)
+            baseInfo['system_machine'] = machine;
         baseInfo['tracing_started_ms'] = (info['tracing_started_ns'] / constant_1.NS_TO_MS).toFixed(1);
         baseInfo['tracing_ended_ms'] = (info['tracing_disabled_ns'] / constant_1.NS_TO_MS).toFixed(1);
     }
@@ -3308,9 +4463,2601 @@ async function queryTraceMetadata(traceQuery) {
 
 /***/ },
 
+/***/ 3002
+(__unused_webpack_module, exports) {
+
+"use strict";
+
+// Copyright 2026 The Lynx Authors. All rights reserved.
+// Licensed under the Apache License Version 2.0.
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.conflictsWithKernel = conflictsWithKernel;
+exports.classifyTracePlatform = classifyTracePlatform;
+exports.queryTracePlatform = queryTracePlatform;
+function conflictsWithKernel(evidence, platform) {
+    const systems = evidence.filter((f) => f.key === 'system_name').map((f) => f.value.toLowerCase());
+    return ((systems.includes('darwin') &&
+        (systems.includes('linux') || (!!platform && !['ios', 'tvos', 'macos'].includes(platform)))) ||
+        (systems.includes('linux') && !!platform && !['linux', 'android', 'harmony'].includes(platform)));
+}
+/** Only positive device/OS evidence selects a platform. A package name or CPU architecture is context. */
+function classifyTracePlatform(evidence) {
+    const candidates = new Set();
+    for (const { key, value } of evidence) {
+        if (key === 'system_name') {
+            if (/^(android|ios|windows|tvos)$/i.test(value))
+                candidates.add(value.toLowerCase());
+            else if (/^(harmonyos|openharmony|ohos)$/i.test(value))
+                candidates.add('harmony');
+            else if (/^(macos|mac os x)$/i.test(value))
+                candidates.add('macos');
+            else if (/^windows[ _]nt$/i.test(value))
+                candidates.add('windows');
+            else if (/^ipados$/i.test(value))
+                candidates.add('ios');
+        }
+        else if ((key === 'android_sdk_version' && /^[1-9]\d*$/.test(value)) ||
+            (key === 'android_build_fingerprint' && /^[^/]+\/[^/]+\/[^:]+:[^/]+\//.test(value)) ||
+            (key === 'system_release' && /(?:^|[-.])android\d+(?:[-.]|$)/i.test(value))) {
+            candidates.add('android');
+        }
+        else if (key === 'system_machine') {
+            if (/^(iPhone|iPad|iPod)(?:\d+,\d+)?$/i.test(value))
+                candidates.add('ios');
+            else if (/^AppleTV\d+,\d+$/i.test(value))
+                candidates.add('tvos');
+            else if (/^i?Mac[A-Za-z]*\d+,\d+$/i.test(value))
+                candidates.add('macos');
+        }
+    }
+    const [candidate] = candidates;
+    const status = candidates.size > 1 || conflictsWithKernel(evidence, candidate) ? 'conflict' : candidate ? 'resolved' : 'unknown';
+    return { status, platform: status === 'resolved' ? candidate : null, evidence };
+}
+async function queryTracePlatform(tq) {
+    const rows = await tq.query(`
+    SELECT name AS key, COALESCE(str_value, CAST(int_value AS TEXT)) AS value FROM metadata
+    WHERE name IN ('system_name','system_machine','system_release','android_sdk_version',
+                   'android_build_fingerprint','android_device_manufacturer')
+    UNION
+    SELECT 'lynx_process', p.name FROM slice s
+    LEFT JOIN thread_track tt ON tt.id = s.track_id LEFT JOIN thread t ON t.utid = tt.utid
+    LEFT JOIN process_track pt ON pt.id = s.track_id JOIN process p ON p.upid = COALESCE(t.upid, pt.upid)
+    WHERE s.name = 'LynxEngineVersion' AND p.name IS NOT NULL
+    ORDER BY key, value`);
+    return classifyTracePlatform(rows.flatMap(({ key, value }) => typeof key === 'string' && typeof value === 'string' && value.trim() ? [{ key, value: value.trim() }] : []));
+}
+//# sourceMappingURL=query_trace_platform.js.map
+
+/***/ },
+
+/***/ 7247
+(__unused_webpack_module, exports, __webpack_require__) {
+
+"use strict";
+
+var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    var desc = Object.getOwnPropertyDescriptor(m, k);
+    if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+      desc = { enumerable: true, get: function() { return m[k]; } };
+    }
+    Object.defineProperty(o, k2, desc);
+}) : (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    o[k2] = m[k];
+}));
+var __setModuleDefault = (this && this.__setModuleDefault) || (Object.create ? (function(o, v) {
+    Object.defineProperty(o, "default", { enumerable: true, value: v });
+}) : function(o, v) {
+    o["default"] = v;
+});
+var __importStar = (this && this.__importStar) || (function () {
+    var ownKeys = function(o) {
+        ownKeys = Object.getOwnPropertyNames || function (o) {
+            var ar = [];
+            for (var k in o) if (Object.prototype.hasOwnProperty.call(o, k)) ar[ar.length] = k;
+            return ar;
+        };
+        return ownKeys(o);
+    };
+    return function (mod) {
+        if (mod && mod.__esModule) return mod;
+        var result = {};
+        if (mod != null) for (var k = ownKeys(mod), i = 0; i < k.length; i++) if (k[i] !== "default") __createBinding(result, mod, k[i]);
+        __setModuleDefault(result, mod);
+        return result;
+    };
+})();
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.AnalysisTiming = void 0;
+exports.wallTime = wallTime;
+exports.startAnalysis = startAnalysis;
+exports.finishAnalysis = finishAnalysis;
+// Copyright 2026 The Lynx Authors. All rights reserved.
+// Licensed under the Apache License Version 2.0.
+const node_crypto_1 = __webpack_require__(7598);
+const fs = __importStar(__webpack_require__(3024));
+const path = __importStar(__webpack_require__(6760));
+function wallTime(date = new Date()) {
+    const offset = -date.getTimezoneOffset();
+    const local = new Date(date.getTime() + offset * 60000).toISOString().slice(0, -1);
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${local}${offset < 0 ? '-' : '+'}${pad(Math.floor(Math.abs(offset) / 60))}:${pad(Math.abs(offset) % 60)}`;
+}
+function startAnalysis(startedAt) {
+    if (typeof startedAt !== 'string' ||
+        !/^\d{4}-\d\d-\d\dT.*(?:Z|[+-]\d\d:\d\d)$/.test(startedAt) ||
+        !Number.isFinite(Date.parse(startedAt)))
+        throw new Error('Analysis start must be a wall-clock timestamp with timezone from memory-paths');
+    return { startedAt };
+}
+function finishAnalysis(result, model, completedAt = wallTime()) {
+    const run = result.analysisRun;
+    if (!run || run.completedAt)
+        return; // Offline rendering never restarts the clock or changes authorship.
+    if (!Number.isFinite(Date.parse(completedAt)) ||
+        Date.parse(completedAt) < Date.parse(startAnalysis(run.startedAt).startedAt))
+        throw new Error('Analysis completion precedes the recorded start');
+    if (model !== undefined && (!model.trim() || model.length > 200 || /[\r\n]/.test(model)))
+        throw new Error('Invalid analysis model name');
+    run.completedAt = completedAt;
+    if (model)
+        run.model = model.trim();
+}
+/** One atomic record per interval: concurrent delegates never rewrite each other's data. */
+class AnalysisTiming {
+    constructor(file, expected) {
+        const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+        this.run = { ...startAnalysis(saved.startedAt), runId: saved.runId };
+        if (expected && (expected.startedAt !== saved.startedAt || expected.runId !== saved.runId))
+            throw new Error('The timing record belongs to a different analysis run');
+        this.directory = `${file}.steps`;
+        fs.mkdirSync(this.directory, { recursive: true });
+    }
+    save(step) {
+        const temp = path.join(this.directory, `${(0, node_crypto_1.randomUUID)()}.tmp`);
+        fs.writeFileSync(temp, JSON.stringify(step), { flag: 'wx' });
+        fs.renameSync(temp, path.join(this.directory, `${step.id}.json`));
+    }
+    start(label, startedAt = wallTime(), skipped = false) {
+        if (!label.trim() || label.length > 200 || /[\x00-\x1f\x7f]/.test(label))
+            throw new Error('Expected a short, single-line step label');
+        const id = (0, node_crypto_1.randomUUID)();
+        this.save({ id, label: label.trim(), startedAt, status: skipped ? 'skipped' : 'unfinished' });
+        return id;
+    }
+    end(id, status, endedAt = wallTime()) {
+        if (!/^[\da-f-]{36}$/.test(id) || !['ok', 'failed'].includes(status))
+            throw new Error('Invalid step ID or status');
+        const step = JSON.parse(fs.readFileSync(path.join(this.directory, `${id}.json`), 'utf8'));
+        if (step.status !== 'unfinished')
+            throw new Error('Analysis step already ended');
+        this.save({ ...step, status, endedAt });
+    }
+    measure(label, action) {
+        const id = this.start(label);
+        try {
+            const value = action();
+            this.end(id, 'ok');
+            return value;
+        }
+        catch (error) {
+            this.end(id, 'failed');
+            throw error;
+        }
+    }
+    snapshot() {
+        return fs
+            .readdirSync(this.directory)
+            .filter((f) => f.endsWith('.json'))
+            .map((f) => JSON.parse(fs.readFileSync(path.join(this.directory, f), 'utf8')))
+            .sort((a, b) => Date.parse(a.startedAt) - Date.parse(b.startedAt) || a.id.localeCompare(b.id));
+    }
+}
+exports.AnalysisTiming = AnalysisTiming;
+//# sourceMappingURL=analysis_run.js.map
+
+/***/ },
+
+/***/ 5073
+(module) {
+
+"use strict";
+// Copyright 2026 The Lynx Authors. All rights reserved.
+// Licensed under the Apache License Version 2.0.
+
+const natural = (x) => Number.isSafeInteger(x) && x >= 0;
+const text = (x) => typeof x === 'string' && x.trim().length > 0;
+const rankOrder = (a, b) => b.dominated_slot_bytes - a.dominated_slot_bytes ||
+    a.distance_from_holder - b.distance_from_holder ||
+    a.id - b.id ||
+    a.ord - b.ord;
+// A triage floor, not a number of branches or a definition of a leak.
+const needsReview = (row, index, bytes) => index < 10 || row.dominated_slot_bytes >= bytes / 100;
+function impactEntries(witnesses, slot) {
+    const owned = (n) => n.name.endsWith(` [slot=${slot}]`);
+    const entries = new Set();
+    for (const { path, end } of witnesses) {
+        // Branches share the main prefix. Include the crossing into the main start
+        // if the explanation itself starts inside the exited slot.
+        let start = witnesses[0].start;
+        while (start > 0 && owned(path[start].from))
+            start--;
+        for (let i = start; i < end; i++) {
+            if (!owned(path[i].from) && owned(path[i].to))
+                entries.add(path[i].to.id);
+        }
+    }
+    return entries;
+}
+// New finalizations verify the complete ranking against the raw graph separately.
+// Offline Trace import checks the same scope, ranking policy and per-object decisions.
+function checkBusinessImpactReview(evidence, finding, witnesses) {
+    const ctx = evidence.residual_context;
+    if (ctx?.kind !== 'bts_residual' || !witnesses.length)
+        return;
+    const fail = (msg) => {
+        throw new Error(`Invalid business impact review for ${finding.id}: ${msg}`);
+    };
+    const hash = witnesses[0].hash, index = evidence.snapshots.findIndex((s) => s.sha256 === hash);
+    const snap = evidence.snapshots[index], review = finding.business_impact_review;
+    const scopes = impactEntries(witnesses, ctx.slotId);
+    if (!Array.isArray(review?.decisions))
+        fail('supply business_impact_review.decisions; rank the escaped allocation before selecting business endpoints');
+    if (!scopes.size && (!text(review.scope_gap) || !finding.limitations.includes(review.scope_gap)))
+        fail('no measured target-slot crossing; explain the scope gap in a visible limitation');
+    if (scopes.size && review.scope_gap !== undefined)
+        fail('a scope gap cannot replace a measured crossing');
+    const visible = new Map();
+    for (const w of witnesses) {
+        const ends = new Set(w.endpoints);
+        visible.set(w.path[w.start].from.id, w.path[w.start].from.ord);
+        for (const { to } of w.path.slice(w.start, w.end))
+            if (ends.has(to.id))
+                visible.set(to.id, to.ord);
+    }
+    const required = new Map();
+    for (const id of scopes) {
+        const scan = snap?.business_impact_searches?.[id], ref = `/snapshots/${index}/business_impact_searches/${id}`;
+        if (scan?.version !== 1 ||
+            scan.snapshot_sha256 !== hash ||
+            scan.slot_id !== ctx.slotId ||
+            scan.holder_id !== id ||
+            !finding.evidence_refs.includes(ref) ||
+            !Array.isArray(scan.candidates) ||
+            scan.candidates.length !== scan.candidate_count ||
+            !natural(scan.holder_dominated_slot_bytes) ||
+            !natural(scan.holder_allocations) ||
+            !Array.isArray(snap.residual?.unclassified) ||
+            !natural(snap.residual.unclassified_bytes) ||
+            scan.holder_dominated_slot_bytes > snap.residual.unclassified_bytes ||
+            scan.holder_allocations > snap.residual.unclassified.length)
+            fail(`run rank-retained-objects.js for the measured escape @${id} with --output and cite ${ref}`);
+        const ids = new Set(), ords = new Set();
+        for (const [i, c] of scan.candidates.entries()) {
+            if (!c ||
+                !natural(c.id) ||
+                c.id === id ||
+                ids.has(c.id) ||
+                !natural(c.ord) ||
+                c.ord >= snap.node_count ||
+                ords.has(c.ord) ||
+                !text(c.name) ||
+                !natural(c.dominated_slot_bytes) ||
+                !c.dominated_slot_bytes ||
+                c.dominated_slot_bytes > scan.holder_dominated_slot_bytes ||
+                !natural(c.allocations) ||
+                !c.allocations ||
+                c.allocations > scan.holder_allocations ||
+                !natural(c.distance_from_holder) ||
+                !c.distance_from_holder ||
+                (i && rankOrder(scan.candidates[i - 1], c) > 0))
+                fail('invalid measured candidate identity, size or rank');
+            ids.add(c.id);
+            ords.add(c.ord);
+            if (needsReview(c, i, scan.holder_dominated_slot_bytes) && visible.get(c.id) !== c.ord)
+                required.set(c.id, c);
+        }
+    }
+    for (const row of review.decisions) {
+        const c = required.get(row?.id);
+        if (!c || !['excluded', 'unresolved'].includes(row.status))
+            fail('unexpected, duplicated or already displayed candidate decision');
+        const m = /^\/analysis\/observations\/(\d+)$/.exec(row.observation_ref);
+        const obs = m && evidence.analysis?.observations?.[+m[1]];
+        if (!obs ||
+            obs.kind !== 'business-impact' ||
+            obs.node_id !== c.id ||
+            obs.snapshot_sha256 !== hash ||
+            !text(obs.source) ||
+            !text(obs.excerpt) ||
+            !finding.evidence_refs.includes(row.observation_ref))
+            fail(`bind @${c.id} to its own business-impact observation and explain its disposition`);
+        // A rank is not evidence of function or ownership. Exclusion needs a measured
+        // object/edge endpoint; a failed lookup stays unresolved with a visible gap.
+        if (row.status === 'excluded' || obs.node_ref !== undefined) {
+            const p = /^\/queries\/(\d+)\/samples\/(\d+)\/(node|(?:path|paths\/(\d+))\/(\d+)\/(from|to))$/.exec(obs.node_ref);
+            const s = p && evidence.queries?.[+p[1]]?.samples?.[+p[2]];
+            const edge = s && p[3] !== 'node' && (p[4] === undefined ? s.path : s.paths?.[+p[4]])?.[+p[5]];
+            const n = s && (p[3] === 'node' ? s.node : edge?.[p[6]]);
+            if (s?.snapshot_sha256 !== hash ||
+                n?.id !== c.id ||
+                n.ord !== c.ord ||
+                n.type !== 'object' ||
+                n.name !== `${c.name} [slot=${ctx.slotId}]`)
+                fail(`explain @${c.id} using a measured node_ref in this capture`);
+            if (row.status === 'excluded' && (!edge?.edge || edge.edge.type === 'weak' || edge.bookkeeping)) {
+                const m = /^\/source_evidence\/(\d+)$/.exec(obs.source_ref), src = m && evidence.source_evidence?.[+m[1]];
+                if (src?.snapshot_sha256 !== hash ||
+                    src.target_id !== c.id ||
+                    src.verification !== 'file-position-and-quote' ||
+                    !['snapshot_exact', 'release_correlated'].includes(src.provenance) ||
+                    !finding.evidence_refs.includes(obs.source_ref))
+                    fail(`an object name alone cannot exclude @${c.id}; cite an observed strong edge or aligned source_ref`);
+            }
+        }
+        if (row.status === 'unresolved' &&
+            (!finding.limitations.includes(obs.excerpt) || !new RegExp(`@${c.id}(?!\\d)`).test(obs.excerpt)))
+            fail(`record the specific unresolved @${c.id} gap in limitations`);
+        required.delete(c.id);
+    }
+    if (required.size)
+        fail(`investigate ${[...required.values()].map((c) => `${c.name}@${c.id}`).join(', ')}: supply visible endpoints or evidenced decisions`);
+}
+module.exports = { rankOrder, needsReview, impactEntries, checkBusinessImpactReview };
+//# sourceMappingURL=business_impact_review.js.map
+
+/***/ },
+
+/***/ 6404
+(__unused_webpack_module, exports, __webpack_require__) {
+
+"use strict";
+
+var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    var desc = Object.getOwnPropertyDescriptor(m, k);
+    if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+      desc = { enumerable: true, get: function() { return m[k]; } };
+    }
+    Object.defineProperty(o, k2, desc);
+}) : (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    o[k2] = m[k];
+}));
+var __setModuleDefault = (this && this.__setModuleDefault) || (Object.create ? (function(o, v) {
+    Object.defineProperty(o, "default", { enumerable: true, value: v });
+}) : function(o, v) {
+    o["default"] = v;
+});
+var __importStar = (this && this.__importStar) || (function () {
+    var ownKeys = function(o) {
+        ownKeys = Object.getOwnPropertyNames || function (o) {
+            var ar = [];
+            for (var k in o) if (Object.prototype.hasOwnProperty.call(o, k)) ar[ar.length] = k;
+            return ar;
+        };
+        return ownKeys(o);
+    };
+    return function (mod) {
+        if (mod && mod.__esModule) return mod;
+        var result = {};
+        if (mod != null) for (var k = ownKeys(mod), i = 0; i < k.length; i++) if (k[i] !== "default") __createBinding(result, mod, k[i]);
+        __setModuleDefault(result, mod);
+        return result;
+    };
+})();
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.checkFrontendCoverage = checkFrontendCoverage;
+exports.checkAllFrontendSnapshots = checkAllFrontendSnapshots;
+// Copyright 2026 The Lynx Authors. All rights reserved.
+// Licensed under the Apache License Version 2.0.
+const child_process_1 = __webpack_require__(5317);
+const fs = __importStar(__webpack_require__(9896));
+const path = __importStar(__webpack_require__(6928));
+const frontend_sources_1 = __webpack_require__(8078);
+const key = (r) => JSON.stringify([r.snapshotSha256, r.instanceId, r.scriptId, r.filename, r.projectId, r.generatedSha256]);
+// Scope comes from the acquisition/instance association, never from a viewN
+// number. Include repeated captures, including cleared and trend-only findings.
+function worklist(result, ledger, inventory) {
+    const work = [];
+    for (const snapshot of result.snapshots) {
+        if (snapshot.integrity !== 'complete' ||
+            snapshot.identityError ||
+            snapshot.instanceId === undefined ||
+            !snapshot.sha256)
+            continue;
+        const instanceId = snapshot.instanceId, sha = snapshot.sha256;
+        const pages = result.pages?.filter((p) => p.instanceId === instanceId) ?? [];
+        const page = pages.length === 1 ? pages[0] : undefined;
+        const scoped = (inventory.artifacts ?? []).filter((a) => {
+            if (!a.snapshotBindings)
+                return false;
+            const releases = ledger.gecko?.resources.filter((r) => (r.state === 'prepared' || r.state === 'partial') && r.projectId === a.projectId) ?? [];
+            if (!releases.length)
+                return a.snapshotBindings.some((b) => b.instanceId === instanceId);
+            return (!!page &&
+                releases.some((r) => 'instances' in r &&
+                    r.instances.some((scope) => scope.instanceId === instanceId &&
+                        (scope.processUpid === undefined ||
+                            scope.processUpid === (page.processUpid ?? page.resourceProcessUpid)))));
+        });
+        if (!scoped.length)
+            continue;
+        if (!Number.isSafeInteger(snapshot.sliceId) ||
+            snapshot.sliceId < 0 ||
+            !Number.isSafeInteger(instanceId) ||
+            instanceId < 0 ||
+            !/^[a-f0-9]{64}$/.test(sha))
+            throw new Error('Invalid snapshot identity in frontend preflight worklist');
+        const saved = result.frontendSources?.snapshots?.[snapshot.snapshotId];
+        if (saved?.sha256 !== sha || !saved.locations.nodes)
+            throw new Error(`Missing preliminary script inventory for slice ${snapshot.sliceId}; package the preliminary report with its prepared sources.`);
+        const offsets = new Map();
+        for (const n of Object.values(saved.locations.nodes)) {
+            let positions = offsets.get(n.scriptId);
+            if (!positions)
+                offsets.set(n.scriptId, (positions = new Set()));
+            if (n.offset !== undefined)
+                positions.add(n.offset);
+        }
+        for (const [scriptId, positions] of offsets) {
+            if (!Number.isSafeInteger(scriptId) || scriptId < 0)
+                throw new Error(`Invalid script ID for slice ${snapshot.sliceId}`);
+            const filename = saved.locations.bindings?.[scriptId]?.script;
+            if (!filename)
+                throw new Error(`Missing runtime filename for slice ${snapshot.sliceId} script ${scriptId}`);
+            const name = filename.replace(/[?#].*$/, '');
+            for (const artifact of scoped) {
+                const project = inventory.projects?.find((p) => p.id === artifact.projectId);
+                if (project?.scriptPrefixes?.length && !project.scriptPrefixes.some((prefix) => name.startsWith(prefix)))
+                    continue;
+                if (path.posix.basename(name) !== path.basename(artifact.script))
+                    continue;
+                work.push({
+                    snapshot,
+                    artifact,
+                    positions: positions.size,
+                    sameName: Object.values(saved.locations.bindings).filter((b) => b.script === filename).length,
+                    pair: {
+                        instanceId,
+                        snapshotSha256: sha,
+                        scriptId,
+                        filename,
+                        projectId: artifact.projectId,
+                        generatedSha256: artifact.scriptSha256,
+                    },
+                });
+            }
+        }
+    }
+    return work;
+}
+function checkFrontendCoverage(result, ledger, inventory) {
+    const work = worklist(result, ledger, inventory);
+    const receipts = ledger.frontend.binding?.unboundScripts ?? [];
+    if (!Array.isArray(receipts))
+        throw new Error('Expected per-script frontend preflight results.');
+    const failures = new Map(receipts.map((r) => [key(r), r]));
+    const missing = [];
+    const captureKey = (p) => JSON.stringify([p.instanceId, p.snapshotSha256, p.scriptId, p.filename]);
+    const bound = new Set(), selected = new Set();
+    for (const { snapshot, artifact, pair: p } of work) {
+        if (!artifact.snapshotBindings?.some((b) => b.sha256 === p.snapshotSha256 &&
+            b.instanceId === p.instanceId &&
+            b.scriptId === p.scriptId &&
+            b.filename === p.filename &&
+            (!b.crossSnapshot || b.crossSnapshot.traceSha256 === result.artifacts?.trace.sha256)))
+            continue;
+        if (selected.has(captureKey(p)))
+            throw new Error(`Ambiguous frontend binding for slice ${snapshot.sliceId} script ${p.scriptId}. Verify the release scope before finalizing.`);
+        selected.add(captureKey(p));
+        bound.add(key(p));
+    }
+    for (const { snapshot, positions, sameName, pair: p } of work) {
+        if (bound.has(key(p)))
+            continue;
+        const r = failures.get(key(p));
+        if (r &&
+            r.reason?.trim() &&
+            Number.isSafeInteger(r.matched) &&
+            r.matched >= 0 &&
+            Number.isSafeInteger(r.mismatched) &&
+            ((r.failure === 'insufficient-evidence' &&
+                r.mismatched === 0 &&
+                r.matched === positions &&
+                Number.isSafeInteger(r.minPositionsWithoutNames) &&
+                r.matched < r.minPositionsWithoutNames) ||
+                (r.failure === 'ambiguous' && sameName > 1 && r.mismatched === 0) ||
+                (r.failure === 'unsupported-locations' && !positions) ||
+                (r.failure === 'eliminated' && r.mismatched > 0 && selected.has(captureKey(p)))))
+            continue;
+        missing.push(`instance ${p.instanceId}, slice ${snapshot.sliceId}, script ${p.scriptId}: ${p.filename}`);
+    }
+    if (missing.length)
+        throw new Error(`Incomplete snapshot viewer bindings (${missing.length} unchecked or conflicting pairs). Run frontend-check-snapshots on all captures, including trend/cleared pages:\n${missing.join('\n')}`);
+}
+function checkAllFrontendSnapshots(dataFile, manifest, analyzer, directory, ledger, timing) {
+    if (ledger.frontend.state !== 'prepared' || ledger.frontend.manifestDigest !== manifest.digest)
+        throw new Error('Use the same prepared frontend manifest and release ledger for this run.');
+    const result = JSON.parse(fs.readFileSync(dataFile, 'utf8'));
+    const script = path.join(analyzer, 'scripts/source-preflight.js');
+    if (!fs.statSync(script).isFile())
+        throw new Error(`Missing selected analyzer preflight: ${script}`);
+    const work = worklist(result, ledger, manifest), projects = structuredClone(manifest.projects);
+    fs.mkdirSync(directory, { recursive: false }); // Proofs and updated inputs belong to a fresh run directory.
+    const unboundScripts = [];
+    let matched = 0, corroborated = 0;
+    const groups = new Map();
+    for (const item of work) {
+        const group = groups.get(item.snapshot.snapshotId);
+        if (group)
+            group.push(item);
+        else
+            groups.set(item.snapshot.snapshotId, [item]);
+    }
+    for (const group of groups.values()) {
+        const snap = group[0].snapshot;
+        if (!snap.outputPath)
+            throw new Error(`Missing heap file for slice ${snap.sliceId}`);
+        const heapPath = path.resolve(path.dirname(dataFile), snap.outputPath);
+        const entries = Array.from(new Map(group.map(({ artifact, pair }) => [
+            JSON.stringify([artifact.script, pair.filename]),
+            {
+                filename: pair.filename,
+                generated_file: artifact.script,
+                generated_sha256: artifact.scriptSha256,
+                snapshot_sha256: snap.sha256,
+            },
+        ])).values());
+        const list = path.join(directory, `${snap.sliceId}-inputs.json`), out = path.join(directory, `${snap.sliceId}-results.json`);
+        fs.writeFileSync(list, JSON.stringify(entries));
+        const preflight = () => (0, child_process_1.execFileSync)(process.execPath, [
+            script,
+            '--snapshot',
+            heapPath,
+            '--sources',
+            list,
+            '--trace-analysis',
+            dataFile,
+            '--output',
+            out,
+        ], { stdio: ['ignore', 'ignore', 'inherit'] });
+        if (timing)
+            timing.measure(`source-preflight · instance ${snap.instanceId ?? '?'} · slice ${snap.sliceId} · ${entries.length} JS`, preflight);
+        else
+            preflight();
+        const proofs = JSON.parse(fs.readFileSync(out, 'utf8')).sources;
+        for (const { artifact, pair } of group) {
+            const proof = proofs.find((p) => p.snapshot_sha256 === pair.snapshotSha256 &&
+                p.generated_sha256 === pair.generatedSha256 &&
+                p.filename === pair.filename);
+            if (!proof)
+                throw new Error(`Preflight omitted ${key(pair)}`);
+            const file = projects
+                .find((p) => p.id === artifact.projectId)
+                .artifactFiles.find((f) => f.script === artifact.script);
+            // Replace previously selected proofs for this exact capture/URL; keep other explicitly scoped inputs.
+            file.snapshotChecks = file.snapshotChecks.filter((c) => {
+                if (c.instanceId !== pair.instanceId)
+                    return true;
+                const old = JSON.parse(fs.readFileSync(c.preflight, 'utf8'));
+                return (old.snapshot_sha256 !== pair.snapshotSha256 ||
+                    old.filename !== pair.filename ||
+                    old.script_id !== pair.scriptId);
+            });
+            if (proof.status === 'matched' && proof.confidence === 'high' && proof.script_id === pair.scriptId) {
+                const receipt = path.join(directory, `${snap.sliceId}-${pair.scriptId}-${artifact.scriptSha256}.json`);
+                fs.writeFileSync(receipt, JSON.stringify(proof, null, 2));
+                file.snapshotChecks.push({ instanceId: pair.instanceId, preflight: receipt });
+                matched++;
+                if (proof.cross_snapshot)
+                    corroborated++;
+            }
+            else {
+                const candidate = proof.candidates?.find((c) => c.script_id === pair.scriptId);
+                unboundScripts.push({
+                    ...pair,
+                    failure: candidate?.status === 'eliminated' ? 'eliminated' : (proof.failure_kind ?? 'invalid-input'),
+                    matched: candidate?.matched ?? 0,
+                    mismatched: candidate?.mismatched ?? 0,
+                    reason: proof.reason,
+                    ...(proof.policy ? { minPositionsWithoutNames: proof.policy.min_positions_without_names } : {}),
+                });
+            }
+        }
+    }
+    const updated = (0, frontend_sources_1.prepareFrontend)({ version: 1, projects }, directory);
+    const info = { manifestDigest: updated.digest, checkedPairs: work.length, matched, corroborated, unboundScripts };
+    fs.writeFileSync(path.join(directory, 'coverage.json'), JSON.stringify(info, null, 2));
+    fs.writeFileSync(path.join(directory, 'frontend-manifest.json'), JSON.stringify(updated, null, 2));
+    return info;
+}
+//# sourceMappingURL=frontend_coverage.js.map
+
+/***/ },
+
+/***/ 8078
+(__unused_webpack_module, exports, __webpack_require__) {
+
+"use strict";
+
+// Copyright 2026 The Lynx Authors. All rights reserved.
+// Licensed under the Apache License Version 2.0.
+var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    var desc = Object.getOwnPropertyDescriptor(m, k);
+    if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+      desc = { enumerable: true, get: function() { return m[k]; } };
+    }
+    Object.defineProperty(o, k2, desc);
+}) : (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    o[k2] = m[k];
+}));
+var __setModuleDefault = (this && this.__setModuleDefault) || (Object.create ? (function(o, v) {
+    Object.defineProperty(o, "default", { enumerable: true, value: v });
+}) : function(o, v) {
+    o["default"] = v;
+});
+var __importStar = (this && this.__importStar) || (function () {
+    var ownKeys = function(o) {
+        ownKeys = Object.getOwnPropertyNames || function (o) {
+            var ar = [];
+            for (var k in o) if (Object.prototype.hasOwnProperty.call(o, k)) ar[ar.length] = k;
+            return ar;
+        };
+        return ownKeys(o);
+    };
+    return function (mod) {
+        if (mod && mod.__esModule) return mod;
+        var result = {};
+        if (mod != null) for (var k = ownKeys(mod), i = 0; i < k.length; i++) if (k[i] !== "default") __createBinding(result, mod, k[i]);
+        __setModuleDefault(result, mod);
+        return result;
+    };
+})();
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.FrontendSourceResolver = void 0;
+exports.contained = contained;
+exports.findSource = findSource;
+exports.loadSourceMap = loadSourceMap;
+exports.prepareFrontend = prepareFrontend;
+exports.readLynxSources = readLynxSources;
+exports.combineSources = combineSources;
+exports.readFrontend = readFrontend;
+exports.confirmFrontend = confirmFrontend;
+exports.generatedPosition = generatedPosition;
+exports.intermediateExcerpt = intermediateExcerpt;
+const child_process_1 = __webpack_require__(5317);
+const crypto_1 = __webpack_require__(6982);
+const fs = __importStar(__webpack_require__(9896));
+const path = __importStar(__webpack_require__(6928));
+const url_1 = __webpack_require__(7016);
+const source_map_js_1 = __webpack_require__(2427);
+const acorn_1 = __webpack_require__(4359);
+const original_position_1 = __webpack_require__(6640);
+const gecko_map_pairing_1 = __webpack_require__(8634);
+const npm_source_packages_1 = __webpack_require__(3946);
+const lynx_build_platform_1 = __webpack_require__(2095);
+const lynx_source_selection_1 = __webpack_require__(8801);
+const hash = (value) => (0, crypto_1.createHash)('sha256').update(value).digest('hex');
+const SOURCE_CACHE_VERSION = 12;
+const hashFile = (file) => hash(fs.readFileSync(file));
+const git = (root, args) => (0, child_process_1.execFileSync)('git', ['-C', root, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+function contained(root, file) {
+    const relative = path.relative(root, file);
+    return relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+}
+function filesIn(directory) {
+    if (!fs.existsSync(directory) || !fs.statSync(directory).isDirectory()) {
+        throw new Error(`Frontend output directory is missing: ${directory}`);
+    }
+    return fs
+        .readdirSync(directory, { withFileTypes: true })
+        .sort((a, b) => a.name.localeCompare(b.name))
+        .flatMap((entry) => {
+        if (entry.isDirectory() && entry.name === npm_source_packages_1.NPM_MATERIALS_DIRECTORY)
+            return [];
+        const file = path.join(directory, entry.name);
+        return entry.isDirectory() ? filesIn(file) : entry.isFile() ? [file] : [];
+    });
+}
+/** Build machines often embed absolute paths. Require a unique suffix and matching content. */
+function sourceCandidates(root, source, expected, mapFile) {
+    let normalized;
+    try {
+        normalized = source.startsWith('file:') ? (0, url_1.fileURLToPath)(source) : decodeURIComponent(source);
+    }
+    catch {
+        return [];
+    }
+    const segments = normalized.replace(/\\/g, '/').split('/').filter(Boolean);
+    const matches = new Set();
+    if (mapFile) {
+        const candidate = path.resolve(path.dirname(mapFile), normalized);
+        // The map may be reached via a symlink to the checkout or its parent (e.g. macOS /var).
+        // Compare canonical paths before reading any candidate bytes.
+        if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+            const real = fs.realpathSync(candidate);
+            // A workspace symlink may traverse node_modules but resolve to tracked repository source.
+            // Installed dependencies remain excluded, even when their store lives under the root.
+            if (contained(root, real) &&
+                !path.relative(root, real).split(path.sep).includes('node_modules') &&
+                (expected == null || fs.readFileSync(real, 'utf8') === expected))
+                matches.add(real);
+        }
+    }
+    // Maps acquired separately still refer to their original build layout (e.g. ../src/App.tsx).
+    // Rebase only leading traversal; every candidate must remain inside the specified source root.
+    while (segments[0] === '..' || segments[0] === '.')
+        segments.shift();
+    if (segments.includes('..') || segments.includes('node_modules'))
+        return [...matches];
+    for (let start = 0; start < segments.length; start++) {
+        const candidate = path.resolve(root, ...segments.slice(start));
+        if (!contained(root, candidate) || !fs.existsSync(candidate) || !fs.statSync(candidate).isFile())
+            continue;
+        const real = fs.realpathSync(candidate);
+        if (!contained(root, real) || path.relative(root, real).split(path.sep).includes('node_modules'))
+            continue;
+        if (expected !== undefined && expected !== null && fs.readFileSync(real, 'utf8') !== expected)
+            continue;
+        matches.add(real);
+    }
+    return [...matches];
+}
+function findSource(root, source, expected, mapFile) {
+    const matches = sourceCandidates(root, source, expected, mapFile);
+    return matches.length === 1 ? matches[0] : undefined;
+}
+/** Inline maps belong to the unchanged generated script; never strip their data URL. */
+function loadSourceMap(script, explicitMap) {
+    if (explicitMap)
+        return { raw: JSON.parse(fs.readFileSync(explicitMap, 'utf8')), file: explicitMap };
+    const text = fs.readFileSync(script, 'utf8');
+    const inline = /\/\/[#@]\s*sourceMappingURL=(data:application\/json[^\r\n]*)\s*$/.exec(text)?.[1];
+    if (inline) {
+        const comma = inline.indexOf(',');
+        const payload = inline.slice(comma + 1).trim();
+        const json = inline.slice(0, comma).includes(';base64')
+            ? Buffer.from(payload, 'base64').toString('utf8')
+            : decodeURIComponent(payload);
+        return { raw: JSON.parse(json), file: script, inlineMap: true };
+    }
+    const file = `${script}.map`;
+    return fs.existsSync(file) ? { raw: JSON.parse(fs.readFileSync(file, 'utf8')), file } : undefined;
+}
+/** Discover the graph at preparation time so the manifest digest covers every eligible hop. */
+function prepareLayers(project, first, raw, fileInfo, npm, warnings, savedOnly) {
+    const layers = Object.create(null);
+    const pending = [[first, raw]];
+    const declared = new Map();
+    for (const { script, map } of project.intermediateMaps ?? []) {
+        declared.set(script, !declared.has(script) || declared.get(script) === map ? map : null);
+    }
+    for (let i = 0; i < pending.length; i++) {
+        const [layer, map] = pending[i];
+        const consumer = new source_map_js_1.SourceMapConsumer(map);
+        consumer.eachMapping(() => { }); // Force validation of lazy mappings.
+        for (const source of consumer.sources) {
+            const stop = (reason) => ((layer.stops ??= Object.create(null))[source] = reason);
+            const content = consumer.sourceContentFor(source, true);
+            const dependency = npm?.identify(source, project.root, project.npmPackageVersions);
+            // An older manifest may know other packages but predate this allowlist entry.
+            const saved = dependency && project.npmReleases?.[`${dependency.rule.name}@${dependency.version}`];
+            if (npm && dependency && (!savedOnly || saved || !dependency.version || content == null)) {
+                const matched = npm.lookup(dependency, content, (project.npmReleases ??= {}));
+                if ('error' in matched) {
+                    if (content != null && !/\.(?:[cm]?js|jsx)$/.test(source))
+                        warnings.push(`${project.id}: ${source}: ${matched.error}`);
+                    else
+                        stop(matched.error);
+                }
+                else {
+                    layer.sources[source] = matched.source;
+                    if (matched.layer)
+                        layers[matched.source.file] = matched.layer;
+                    if (matched.stop)
+                        stop(matched.stop);
+                }
+                continue;
+            }
+            if (layer !== first && content == null) {
+                stop('Missing sourcesContent for the next mapped source.');
+                continue;
+            }
+            const candidates = sourceCandidates(project.root, source, undefined, layer.map);
+            if (!candidates.length)
+                continue; // May still use sourcesContent offline.
+            const js = /\.(?:[cm]?js|jsx)$/i.test(source);
+            const expected = content == null ? undefined : Buffer.from(content);
+            const matches = candidates.flatMap((file) => {
+                const bytes = fs.readFileSync(file);
+                if (!expected || bytes.equals(expected))
+                    return [{ file, stripped: false }];
+                if (js &&
+                    bytes.subarray(0, expected.length).equals(expected) &&
+                    /[\r\n]$/.test(content) &&
+                    /^\/\/[#@][ \t]*sourceMappingURL=[^\r\n]+(?:\r\n|\r|\n)?$/.test(bytes.subarray(expected.length).toString('utf8'))) {
+                    return [{ file, stripped: true }];
+                }
+                return [];
+            });
+            if (matches.length !== 1) {
+                stop(matches.length ? 'Ambiguous checkout source.' : 'Checkout source differs from sourcesContent.');
+                continue;
+            }
+            const { file, stripped } = matches[0];
+            layer.sources[source] = {
+                ...fileInfo(file),
+                ...(stripped ? { inputMatch: 'without-map-comment' } : {}),
+            };
+            const explicit = declared.get(file);
+            if (explicit === null) {
+                stop('Multiple intermediate maps supplied for this source.');
+                continue;
+            }
+            const directive = /(?:^|[\r\n])\/\/[#@]\s*sourceMappingURL=([^\r\n]+)\s*$/
+                .exec(stripped ? fs.readFileSync(file, 'utf8') : (content ?? ''))?.[1]
+                ?.trim();
+            if (!explicit && !js && !directive && !fs.existsSync(`${file}.map`))
+                continue;
+            if (!expected) {
+                stop('Missing sourcesContent to verify the next map input.');
+                continue;
+            }
+            if (layers[file])
+                continue;
+            try {
+                let sidecar = explicit;
+                if (!sidecar && !directive?.startsWith('data:')) {
+                    if (directive && (/^[\w+.-]+:/.test(directive) || directive.startsWith('//'))) {
+                        stop('External map URL is not a prepared local artifact.');
+                        continue;
+                    }
+                    sidecar = directive ? path.resolve(path.dirname(file), decodeURIComponent(directive)) : `${file}.map`;
+                    if (!fs.statSync(sidecar, { throwIfNoEntry: false })?.isFile() ||
+                        !contained(project.root, fs.realpathSync(sidecar))) {
+                        stop('No further local source map was supplied.');
+                        continue;
+                    }
+                }
+                const next = loadSourceMap(file, sidecar);
+                if (!next ||
+                    Number(next.raw.version) !== 3 ||
+                    !next.raw.mappings ||
+                    !Array.isArray(next.raw.sources) ||
+                    (!explicit && !directive && !next.raw.file) ||
+                    (next.raw.file && path.basename(next.raw.file) !== path.basename(file))) {
+                    stop('Invalid intermediate map or mismatched map.file.');
+                    continue;
+                }
+                new source_map_js_1.SourceMapConsumer(next.raw).eachMapping(() => { });
+                const child = {
+                    script: file,
+                    scriptSha256: layer.sources[source].sha256,
+                    map: next.file,
+                    ...(next.inlineMap ? { inlineMap: true } : {}),
+                    mapSha256: hashFile(next.file),
+                    sources: Object.create(null),
+                };
+                layers[file] = child;
+                pending.push([child, next.raw]);
+            }
+            catch {
+                stop('Cannot read or decode the intermediate map.');
+            }
+        }
+    }
+    return Object.keys(layers).length ? layers : undefined;
+}
+function manifestDigest(manifest) {
+    return hash(JSON.stringify({
+        version: manifest.version,
+        projects: manifest.projects,
+        artifacts: manifest.artifacts,
+        warnings: manifest.warnings,
+    }));
+}
+function prepareFrontend(config, base, gecko, npm) {
+    if (config.version !== 1 || !Array.isArray(config.projects) || !config.projects.length) {
+        throw new Error('Expected frontend config version 1 with at least one project.');
+    }
+    const projects = [];
+    const artifacts = [];
+    const warnings = [];
+    const ids = new Set();
+    const offlineNpm = new npm_source_packages_1.CoreNpmSources();
+    for (const input of (0, gecko_map_pairing_1.pairGeckoMaps)(config.projects, base, gecko)) {
+        if (!input.id || ids.has(input.id))
+            throw new Error('Frontend project IDs must be nonempty and unique.');
+        ids.add(input.id);
+        if (input.abandoned) {
+            if (input.abandoned.userConfirmed !== true || !input.abandoned.reason?.trim()) {
+                throw new Error(`Abandoning ${input.id} requires the user's explicit agreement and reason.`);
+            }
+            projects.push(input);
+            continue;
+        }
+        if (!input.root || (input.origin && !['local', 'git'].includes(input.origin.kind))) {
+            throw new Error(`Frontend project ${input.id} requires a root and a valid origin kind.`);
+        }
+        const root = fs.realpathSync(path.resolve(base, input.root));
+        if (input.artifactFiles !== undefined) {
+            if (!Array.isArray(input.artifactFiles) ||
+                !input.artifactFiles.length ||
+                input.artifactFiles.some((file) => !file ||
+                    typeof file.script !== 'string' ||
+                    !file.script.trim() ||
+                    (file.map !== undefined && (typeof file.map !== 'string' || !file.map.trim())) ||
+                    (input.lynx && file.snapshotChecks !== undefined) ||
+                    (file.snapshotChecks !== undefined &&
+                        (!Array.isArray(file.snapshotChecks) ||
+                            file.snapshotChecks.some((c) => !c ||
+                                !Number.isSafeInteger(c.instanceId) ||
+                                c.instanceId < 0 ||
+                                typeof c.preflight !== 'string' ||
+                                !c.preflight.trim()))))) {
+                throw new Error(`Explicit artifactFiles require nonempty script paths; Lynx entries require a map and use runtime offset checks: ${input.id}`);
+            }
+        }
+        if (input.artifactOrigin &&
+            (!['local', 'git', 'url'].includes(input.artifactOrigin.kind) ||
+                !input.artifactOrigin.locator?.trim() ||
+                (input.artifactOrigin.kind === 'git' && !input.artifactOrigin.ref?.trim()))) {
+            throw new Error(`Invalid artifact acquisition provenance: ${input.id}`);
+        }
+        if (input.lynx) {
+            const { selection, consent, statement, platform } = input.lynx;
+            if (consent !== 'user-specified' &&
+                selection.kind === 'version' &&
+                (0, lynx_source_selection_1.traceLynxVersionInvalidReason)(selection.requested)) {
+                throw new Error(`Invalid Trace-derived Lynx version ${selection.requested}; minimum is ${lynx_source_selection_1.MINIMUM_TRACE_LYNX_VERSION}. Treat it as a missing tag even if the tag exists and request source/revision input.`);
+            }
+            const requested = (0, lynx_source_selection_1.requestedLynxSource)({
+                lynxVersion: selection.kind === 'version' ? selection.requested : undefined,
+                lynxVersionRef: selection.kind === 'version' ? selection.ref : undefined,
+                lynxCommit: selection.kind === 'commit' ? selection.requested : undefined,
+                lynxBranch: selection.kind === 'branch' ? selection.requested : undefined,
+            });
+            if (!requested ||
+                requested.ref !== selection.ref ||
+                !['user-specified', 'trace-version-resolved', 'trace-version-approved'].includes(consent) ||
+                !statement?.trim() ||
+                !platform?.trim() ||
+                (consent !== 'user-specified' && selection.kind !== 'version') ||
+                input.origin?.kind !== 'git' ||
+                !(0, lynx_source_selection_1.isLynxSourceRepository)(input.origin.url ?? '') ||
+                input.origin.ref !== selection.ref) {
+                throw new Error(`Invalid Lynx revision, source provenance or origin for ${input.id}.`);
+            }
+        }
+        else if (input.scriptAliases) {
+            throw new Error('Runtime script aliases require Lynx build provenance.');
+        }
+        const project = {
+            ...input,
+            root,
+            outputDirs: input.artifactFiles ? [] : (input.outputDirs ?? ['dist']).map((dir) => path.resolve(root, dir)),
+            ...(input.intermediateMaps
+                ? {
+                    intermediateMaps: input.intermediateMaps.map(({ script, map }) => ({
+                        script: fs.realpathSync(path.resolve(base, script)),
+                        map: path.resolve(base, map),
+                    })),
+                }
+                : {}),
+            ...(input.artifactFiles
+                ? {
+                    artifactFiles: input.artifactFiles.map((file) => ({
+                        script: path.resolve(base, file.script),
+                        ...(file.map ? { map: path.resolve(base, file.map) } : {}),
+                        ...(file.mapFromResVersion ? { mapFromResVersion: file.mapFromResVersion } : {}),
+                        ...(file.snapshotChecks !== undefined
+                            ? {
+                                snapshotChecks: file.snapshotChecks.map((check) => ({
+                                    instanceId: check.instanceId,
+                                    preflight: path.resolve(base, check.preflight),
+                                })),
+                            }
+                            : {}),
+                    })),
+                }
+                : {}),
+        };
+        // Release receipts are output from this acquisition, not online acquisition instructions.
+        if (npm)
+            delete project.npmReleases;
+        if (input.origin?.kind === 'git') {
+            if (!input.origin.url || !input.origin.ref)
+                throw new Error(`Git project ${input.id} requires URL and ref.`);
+            if (fs.realpathSync(git(root, ['rev-parse', '--show-toplevel'])) !== root) {
+                throw new Error(`${root} must be the requested repository root.`);
+            }
+            if ((0, lynx_source_selection_1.canonicalRepositoryUrl)(git(root, ['remote', 'get-url', 'origin'])) !== (0, lynx_source_selection_1.canonicalRepositoryUrl)(input.origin.url)) {
+                throw new Error(`Git origin does not match the requested URL: ${input.id}`);
+            }
+            project.commit = git(root, ['rev-parse', 'HEAD']);
+            const requested = git(root, ['rev-parse', '--verify', `${input.origin.ref}^{commit}`]);
+            if (requested !== project.commit)
+                throw new Error(`Checkout does not match requested ref: ${input.id}`);
+            if (input.lynx)
+                (0, lynx_build_platform_1.checkBuildPlatform)(input.lynx.buildPlatform, input.lynx.platform, root, project.commit);
+            if (!input.lynx && git(root, ['status', '--porcelain', '--untracked-files=no'])) {
+                throw new Error(`Git project ${input.id} has tracked changes; remote source links would be inaccurate.`);
+            }
+        }
+        projects.push(project);
+        const fileInfos = new Map();
+        const fileInfo = (file) => {
+            let info = fileInfos.get(file);
+            if (!info) {
+                const sha256 = hashFile(file);
+                let tracked = false;
+                if (project.commit) {
+                    try {
+                        tracked =
+                            hash((0, child_process_1.execFileSync)('git', ['-C', root, 'show', `${project.commit}:${path.relative(root, file)}`], {
+                                stdio: ['ignore', 'pipe', 'pipe'],
+                            })) === sha256;
+                    }
+                    catch {
+                        /* Generated or changed files do not get commit links. */
+                    }
+                }
+                info = { file, sha256, tracked };
+                fileInfos.set(file, info);
+            }
+            return info;
+        };
+        let count = 0;
+        const entries = project.artifactFiles ??
+            [...new Set(project.outputDirs.flatMap(filesIn).filter((file) => /\.(?:c|m)?js$/.test(file)))].map((script) => ({
+                script,
+                map: undefined,
+            }));
+        if (new Set(entries.map((entry) => entry.script)).size !== entries.length) {
+            throw new Error(`Duplicate generated script in artifactFiles: ${input.id}`);
+        }
+        for (const entry of entries) {
+            const { script, map } = entry;
+            const loaded = loadSourceMap(script, map);
+            if (!loaded && project.lynx && project.artifactFiles)
+                throw new Error(`Lynx entries require a map: ${script}`);
+            if (!loaded && !project.artifactFiles)
+                continue;
+            const scriptSha256 = hashFile(script);
+            const checks = entry.snapshotChecks;
+            const scope = checks === undefined
+                ? {}
+                : {
+                    snapshotBindings: checks.map(({ instanceId, preflight }) => {
+                        const bytes = fs.readFileSync(preflight);
+                        const proof = JSON.parse(bytes.toString('utf8'));
+                        if (proof?.status !== 'matched' ||
+                            proof.confidence !== 'high' ||
+                            proof.generated_sha256 !== scriptSha256 ||
+                            !/^[a-f0-9]{64}$/.test(proof.snapshot_sha256) ||
+                            !Number.isSafeInteger(proof.script_id) ||
+                            proof.script_id < 0 ||
+                            typeof proof.filename !== 'string' ||
+                            !proof.filename) {
+                            throw new Error(`Invalid or stale snapshot preflight for ${input.id}: ${preflight}`);
+                        }
+                        const cross = proof.cross_snapshot;
+                        if (cross !== undefined &&
+                            (!cross ||
+                                cross.target_instance_id !== instanceId ||
+                                typeof cross.trace_sha256 !== 'string' ||
+                                !/^[a-f0-9]{64}$/.test(cross.trace_sha256) ||
+                                typeof cross.witness_snapshot_sha256 !== 'string' ||
+                                !/^[a-f0-9]{64}$/.test(cross.witness_snapshot_sha256) ||
+                                cross.witness_snapshot_sha256 === proof.snapshot_sha256 ||
+                                !Number.isSafeInteger(cross.witness_script_id) ||
+                                cross.witness_script_id < 0 ||
+                                !Array.isArray(cross.shared_definitions) ||
+                                cross.shared_definitions.some((definition) => !definition ||
+                                    !Number.isSafeInteger(definition.source_offset) ||
+                                    definition.source_offset < 0 ||
+                                    !Number.isSafeInteger(definition.node_id) ||
+                                    definition.node_id < 0) ||
+                                new Set(cross.shared_definitions.map((definition) => definition.source_offset)).size < 3 ||
+                                new Set(cross.shared_definitions.map((definition) => definition.node_id))
+                                    .size !== cross.shared_definitions.length)) {
+                            throw new Error(`Invalid cross-snapshot preflight for ${input.id}: ${preflight}`);
+                        }
+                        return {
+                            instanceId,
+                            sha256: String(proof.snapshot_sha256),
+                            scriptId: Number(proof.script_id),
+                            filename: String(proof.filename),
+                            ...(cross
+                                ? {
+                                    crossSnapshot: {
+                                        traceSha256: cross.trace_sha256,
+                                        witnessSha256: String(cross.witness_snapshot_sha256),
+                                        witnessScriptId: Number(cross.witness_script_id),
+                                        sharedDefinitions: cross.shared_definitions.length,
+                                        proofSha256: hash(bytes),
+                                    },
+                                }
+                                : {}),
+                        };
+                    }),
+                };
+            if (!loaded) {
+                if (!fs.statSync(script).size)
+                    throw new Error(`Empty generated script: ${script}`);
+                artifacts.push({ projectId: input.id, script, scriptSha256, ...scope, sources: {} });
+                warnings.push(`${input.id}: no sourcemap for ${script}; generated JavaScript locations only.`);
+                count++;
+                continue;
+            }
+            const { raw, file: mapFile, inlineMap } = loaded;
+            if (Number(raw.version) !== 3 || !raw.mappings || !Array.isArray(raw.sources)) {
+                throw new Error(`Invalid or empty source map: ${mapFile}`);
+            }
+            if (!fs.statSync(script).size)
+                throw new Error(`Empty generated script: ${script}`);
+            if (raw.file && path.basename(raw.file) !== path.basename(script)) {
+                warnings.push(`${input.id}: map.file=${raw.file} differs from ${path.basename(script)}; verify the build pair.`);
+            }
+            const artifact = {
+                projectId: input.id,
+                script,
+                map: mapFile,
+                ...(inlineMap ? { inlineMap } : {}),
+                scriptSha256,
+                ...scope,
+                mapSha256: hashFile(mapFile),
+                ...(entry.mapFromResVersion ? { mapFromResVersion: entry.mapFromResVersion } : {}),
+                sources: Object.create(null),
+            };
+            artifact.intermediateMaps = prepareLayers(project, artifact, raw, fileInfo, project.lynx ? undefined : (npm ?? (project.npmReleases ? offlineNpm : undefined)), warnings, !npm);
+            artifacts.push(artifact);
+            count++;
+        }
+        if (!count)
+            throw new Error(`No nonempty JS + v3 sourcemap pairs found for ${input.id}. Build with sourcemaps first.`);
+        for (const script of Object.keys(input.scriptAliases ?? {})) {
+            if (!artifacts.some((artifact) => artifact.projectId === input.id && path.basename(artifact.script) === script)) {
+                throw new Error(`Declared runtime script has no validated JS + sourcemap pair: ${input.id}/${script}`);
+            }
+        }
+    }
+    const manifest = { version: 1, projects, artifacts, warnings };
+    return { ...manifest, digest: manifestDigest(manifest) };
+}
+function readLynxSources(file) {
+    const manifest = readFrontend(file);
+    if (!manifest.artifacts.length || manifest.projects.some((project) => !project.lynx || project.abandoned)) {
+        throw new Error('A Lynx manifest must contain only built Lynx projects with source provenance.');
+    }
+    return manifest;
+}
+/** Keep frontend and runtime preparation records independent while resolving sources together. */
+function combineSources(frontend, lynx) {
+    if (!frontend || !lynx)
+        return frontend ?? lynx;
+    const projects = [...frontend.projects, ...lynx.projects];
+    if (new Set(projects.map((project) => project.id)).size !== projects.length) {
+        throw new Error('Frontend and Lynx project IDs must be distinct.');
+    }
+    const combined = {
+        version: 1,
+        projects,
+        artifacts: [...frontend.artifacts, ...lynx.artifacts],
+        warnings: [...frontend.warnings, ...lynx.warnings],
+    };
+    return { ...combined, digest: manifestDigest(combined) };
+}
+function readFrontend(file) {
+    const manifest = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (manifest.version !== 1 || manifest.digest !== manifestDigest(manifest)) {
+        throw new Error('Frontend manifest was changed. Run frontend-prepare again.');
+    }
+    const current = prepareFrontend({ version: 1, projects: manifest.projects }, path.dirname(file));
+    if (current.digest !== manifest.digest) {
+        throw new Error('Frontend artifacts or sources changed. Run frontend-prepare again before analysis.');
+    }
+    return manifest;
+}
+function confirmFrontend(file, digest, statement) {
+    const manifest = readFrontend(file);
+    if (digest !== manifest.digest || !statement.trim())
+        throw new Error('Exact artifact digest and user confirmation are required.');
+    manifest.confirmation = { digest, statement, at: new Date().toISOString() };
+    fs.writeFileSync(file, JSON.stringify(manifest, null, 2));
+    return manifest;
+}
+/** PrimJS offsets count UTF-8 bytes; sourcemap columns count UTF-16 code units. */
+function generatedPosition(script, offset) {
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset > script.length)
+        throw new Error('Invalid source_offset.');
+    if (offset < script.length && (script[offset] & 0xc0) === 0x80)
+        throw new Error('source_offset splits a UTF-8 character.');
+    const prefix = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(script.subarray(0, offset));
+    const lines = prefix.split(/\r\n|\r|\n|\u2028|\u2029/);
+    return { line: lines.length, column: lines[lines.length - 1].length };
+}
+/** Bounded context around a validated UTF-8 byte boundary, without splitting code points. */
+function generatedSnippet(script, offset) {
+    const beforeLimit = 80;
+    const afterLimit = 160;
+    let start = Math.max(0, offset - beforeLimit * 4);
+    let end = Math.min(script.length, offset + afterLimit * 4);
+    while (start < offset && (script[start] & 0xc0) === 0x80)
+        start++;
+    while (end < script.length && (script[end] & 0xc0) === 0x80)
+        end--;
+    const before = Array.from(script.subarray(start, offset).toString('utf8')).slice(-beforeLimit).join('');
+    const after = Array.from(script.subarray(offset, end).toString('utf8')).slice(0, afterLimit).join('');
+    return {
+        before,
+        after,
+        truncatedBefore: Buffer.byteLength(before) < offset,
+        truncatedAfter: offset + Buffer.byteLength(after) < script.length,
+    };
+}
+function sourceUrl(project, file, line, column) {
+    if (file.displayPath) {
+        if (file.permalink && file.tracked)
+            return `${file.permalink}#L${line}`;
+        return `${(0, url_1.pathToFileURL)(file.file).href}#L${line}${column === undefined ? '' : `:${column}`}`;
+    }
+    if (project.origin?.kind !== 'git')
+        return `${(0, url_1.pathToFileURL)(file.file).href}#L${line}${column === undefined ? '' : `:${column}`}`;
+    if (!project.commit || !file.tracked)
+        return undefined;
+    const relative = path.relative(project.root, file.file).split(path.sep).map(encodeURIComponent).join('/');
+    const repo = (0, lynx_source_selection_1.canonicalRepositoryUrl)(project.origin.url);
+    if (project.origin.linkTemplate) {
+        if (column === undefined && project.origin.linkTemplate.includes('{column}'))
+            return undefined;
+        const values = {
+            repo,
+            commit: project.commit,
+            ref: encodeURIComponent(project.origin.ref),
+            path: relative,
+            line: String(line),
+            column: String(column),
+        };
+        const url = project.origin.linkTemplate.replace(/\{(\w+)\}/g, (_, key) => values[key] ?? '');
+        return /^https?:\/\//.test(url) ? url : undefined;
+    }
+    if (/^https:\/\/github\.com\//.test(repo))
+        return `${repo}/blob/${project.commit}/${relative}#L${line}`;
+    if (/^https:\/\/[^/]*gitlab[^/]*\//.test(repo))
+        return `${repo}/-/blob/${project.commit}/${relative}#L${line}`;
+    return undefined;
+}
+/** The map line is one-based, the UTF-16 column is zero-based. Bound minified neighbors as well as the hit. */
+function intermediateExcerpt(lines, line, column) {
+    const excerptStartLine = Math.max(1, line - 2);
+    const excerpt = lines
+        .slice(excerptStartLine - 1, line + 2)
+        .map((text, i) => {
+        if (text.length <= 240)
+            return text;
+        let start = i + excerptStartLine === line ? Math.max(0, column - 80) : 0;
+        let end = Math.min(text.length, start + 240);
+        if (start > 0 && /[\uDC00-\uDFFF]/.test(text.charAt(start)))
+            start--;
+        if (end < text.length && /[\uDC00-\uDFFF]/.test(text.charAt(end)))
+            end++;
+        return (start ? '…' : '') + text.slice(start, end) + (end < text.length ? '…' : '');
+    })
+        .join('\n');
+    return { excerptStartLine, excerpt };
+}
+class FrontendSourceResolver {
+    constructor(manifest, cachePath) {
+        this.manifest = manifest;
+        this.cachePath = cachePath;
+        this.consumers = new Map();
+        this.originalLines = new Map();
+        this.scripts = new Map();
+        this.functionOffsets = new Map();
+        this.hits = 0;
+        this.misses = 0;
+        let cache;
+        try {
+            cache = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+        }
+        catch {
+            /* First render. */
+        }
+        this.cache = cache?.version === SOURCE_CACHE_VERSION && cache.digest === manifest.digest ? cache.entries : {};
+    }
+    candidates(filename, scriptId, instanceId, sha256, traceSha256) {
+        const name = filename.replace(/[?#].*$/, '');
+        return this.manifest.artifacts.filter((artifact) => {
+            if (artifact.snapshotBindings &&
+                !artifact.snapshotBindings.some((b) => b.instanceId === instanceId &&
+                    b.sha256 === sha256 &&
+                    b.scriptId === scriptId &&
+                    b.filename === filename &&
+                    (!b.crossSnapshot || b.crossSnapshot.traceSha256 === traceSha256)))
+                return false;
+            const project = this.manifest.projects.find((item) => item.id === artifact.projectId);
+            if (project.scriptPrefixes?.length && !project.scriptPrefixes.some((prefix) => name.startsWith(prefix)))
+                return false;
+            const names = project.scriptAliases?.[path.basename(artifact.script)] ?? [path.basename(artifact.script)];
+            return names.some((alias) => name === alias || name.endsWith(`/${alias}`));
+        });
+    }
+    script(artifact) {
+        if (!this.scripts.has(artifact.script))
+            this.scripts.set(artifact.script, fs.readFileSync(artifact.script));
+        return this.scripts.get(artifact.script);
+    }
+    offsets(artifact) {
+        if (!this.functionOffsets.has(artifact.script)) {
+            const text = this.script(artifact).toString('utf8');
+            const ast = (0, acorn_1.parse)(text, { ecmaVersion: 'latest', sourceType: 'script' });
+            const starts = new Set();
+            const visit = (node) => {
+                if (!node || typeof node !== 'object')
+                    return;
+                // PrimJS points class constructors at the `class` token, including synthesized constructors.
+                if ([
+                    'FunctionDeclaration',
+                    'FunctionExpression',
+                    'ArrowFunctionExpression',
+                    'ClassDeclaration',
+                    'ClassExpression',
+                ].includes(node.type)) {
+                    starts.add(node.start);
+                }
+                if ((node.type === 'Property' && node.method) || node.type === 'MethodDefinition') {
+                    starts.add(node.start);
+                    starts.add(node.key.start); // Static method locations omit the `static` keyword.
+                }
+                for (const value of Object.values(node)) {
+                    if (Array.isArray(value))
+                        value.forEach(visit);
+                    else if (value && typeof value === 'object')
+                        visit(value);
+                }
+            };
+            visit(ast);
+            const bytes = new Set();
+            let previous = 0;
+            let offset = 0;
+            for (const start of [...starts].sort((a, b) => a - b)) {
+                offset += Buffer.byteLength(text.slice(previous, start));
+                bytes.add(offset);
+                previous = start;
+            }
+            this.functionOffsets.set(artifact.script, bytes);
+        }
+        return this.functionOffsets.get(artifact.script);
+    }
+    resolve(location, candidates, runtime, failure) {
+        // Runtime decisions are snapshot-scoped, including failure/ambiguity. Never reuse a decision
+        // from another snapshot solely because script IDs and one offset happen to coincide.
+        const key = hash(JSON.stringify([
+            location,
+            candidates.map((a) => [a.projectId, a.script]),
+            runtime?.selected ?? runtime?.error,
+            failure,
+        ]));
+        const cached = this.cache[key];
+        if (cached) {
+            this.hits++;
+            return cached;
+        }
+        this.misses++;
+        const result = { ...location };
+        try {
+            if (runtime?.error)
+                throw new Error(runtime.error);
+            if (!candidates.length && failure)
+                throw new Error(failure);
+            if (runtime)
+                candidates = candidates.filter((artifact) => artifact.script === runtime.selected);
+            if (candidates.length !== 1)
+                throw new Error(candidates.length
+                    ? 'Ambiguous script: multiple frontend projects match. Set scriptPrefixes.'
+                    : 'No matching frontend artifact.');
+            const artifact = candidates[0];
+            const project = this.manifest.projects.find((item) => item.id === artifact.projectId);
+            result.projectId = project.id;
+            const script = this.script(artifact);
+            const generated = location.offset === undefined
+                ? { line: location.generatedLine, column: location.generatedColumn }
+                : generatedPosition(script, location.offset);
+            if (location.offset === undefined) {
+                const line = script.toString('utf8').split(/\r\n|\r|\n|\u2028|\u2029/)[generated.line - 1];
+                if (!Number.isSafeInteger(generated.line) ||
+                    !Number.isSafeInteger(generated.column) ||
+                    generated.column < 0 ||
+                    line === undefined ||
+                    generated.column > line.length) {
+                    throw new Error('Invalid generated source position.');
+                }
+            }
+            result.generatedLine = generated.line;
+            result.generatedColumn = generated.column;
+            result.generatedUrl = `${(0, url_1.pathToFileURL)(artifact.script).href}#L${generated.line}:${generated.column + 1}`;
+            // Keep both source layers; invalid offsets never produce a generated excerpt.
+            if (location.offset !== undefined) {
+                result.generatedSnippet = generatedSnippet(script, location.offset);
+            }
+            if (!artifact.map)
+                throw new Error('No sourcemap supplied; generated JavaScript location only.');
+            const seen = new Set();
+            let layer = artifact;
+            let position = generated;
+            let lines = [];
+            while (layer.map && layer.mapSha256) {
+                const mapKey = JSON.stringify([layer.map, layer.inlineMap, layer.mapSha256]);
+                if (seen.has(mapKey)) {
+                    result.error = 'Source map cycle; stopped at the last verified position.';
+                    break;
+                }
+                seen.add(mapKey);
+                if (!this.consumers.has(mapKey)) {
+                    this.consumers.set(mapKey, new original_position_1.OriginalPositions(new source_map_js_1.SourceMapConsumer(loadSourceMap(layer.script, layer.inlineMap ? undefined : layer.map).raw)));
+                }
+                try {
+                    const consumer = this.consumers.get(mapKey);
+                    const original = consumer.lookup(position);
+                    const file = Object.prototype.hasOwnProperty.call(layer.sources, original.source)
+                        ? layer.sources[original.source]
+                        : undefined;
+                    const stop = layer.stops && Object.prototype.hasOwnProperty.call(layer.stops, original.source)
+                        ? layer.stops[original.source]
+                        : undefined;
+                    if (stop && !file && !/\.(?:[cm]?js|jsx)$/.test(original.source))
+                        throw new Error(stop);
+                    const sourceKey = JSON.stringify([file?.file, mapKey, original.source, project.root]);
+                    let sourceLines = this.originalLines.get(sourceKey);
+                    if (!sourceLines) {
+                        const text = file && !file.inputMatch
+                            ? fs.readFileSync(file.file, 'utf8')
+                            : consumer.consumer.sourceContentFor(original.source, true);
+                        if (text == null)
+                            throw new Error(`Original source is absent: ${original.source}`);
+                        sourceLines = text.split(/\r\n|[\r\n\u2028\u2029]/);
+                        this.originalLines.set(sourceKey, sourceLines);
+                    }
+                    if (original.line < 1 ||
+                        original.line > sourceLines.length ||
+                        (original.column !== null && original.column > sourceLines[original.line - 1].length)) {
+                        throw new Error('Mapped source position is outside the original file.');
+                    }
+                    result.file = !file
+                        ? original.source
+                        : (file.displayPath ??
+                            (project.origin?.kind === 'git' ? path.relative(project.root, file.file) : file.file));
+                    result.line = original.line;
+                    if (original.column === null)
+                        delete result.column;
+                    else
+                        result.column = original.column + 1;
+                    const url = file && sourceUrl(project, file, result.line, result.column);
+                    if (url)
+                        result.url = url;
+                    else
+                        delete result.url;
+                    if (!file)
+                        result.embeddedSource = true;
+                    else
+                        delete result.embeddedSource;
+                    // Only a successful next hop makes the previous location an intermediate layer.
+                    const previous = result.chain?.[result.chain.length - 1];
+                    if (previous)
+                        Object.assign(previous, intermediateExcerpt(lines, previous.line, previous.column - 1));
+                    lines = sourceLines;
+                    const hop = {
+                        map: path.basename(layer.map),
+                        mapSha256: layer.mapSha256,
+                        inline: layer.inlineMap,
+                        file: result.file,
+                        line: result.line,
+                        column: result.column,
+                        exact: original.segment === position.column,
+                        origin: !file ? 'sourcesContent' : file.tracked ? 'repository' : 'local',
+                        inputMatch: file?.inputMatch,
+                        url: result.url ??
+                            (file
+                                ? `${(0, url_1.pathToFileURL)(file.file).href}#L${result.line}${result.column ? `:${result.column}` : ''}`
+                                : undefined),
+                    };
+                    (result.chain ??= []).push(hop);
+                    const next = file && artifact.intermediateMaps?.[file.file];
+                    if (stop || !next || original.column === null) {
+                        if (stop || original.column === null)
+                            result.error = stop ?? 'Overlapping segments identify the line only.';
+                        break;
+                    }
+                    layer = next;
+                    position = { line: original.line, column: original.column };
+                }
+                catch (e) {
+                    result.error = e instanceof Error ? e.message : String(e);
+                    break;
+                }
+            }
+            if (!result.line)
+                throw new Error(result.error ?? 'No source mapping for this position.');
+            // Keep the final source/excerpt in the legacy fields, including after a failed deeper lookup.
+            const original = { line: result.line, column: result.column === undefined ? null : result.column - 1 };
+            result.snippetStartLine = Math.max(1, result.line - 2);
+            // A TS component's mapped function can start at `}> = (` several lines after its name.
+            // Include the declaration in the offline excerpt. Name verification still uses the exact
+            // mapped column; other locations keep the normal two lines of context.
+            if (original.column !== null &&
+                original.column <= 2000 &&
+                /^\s*[}>)\]\s]*>\s*=\s*(?:async\s*)?$/.test(lines[original.line - 1].slice(0, original.column))) {
+                let budget = 2048;
+                for (let n = original.line - 1; n >= Math.max(1, original.line - 32); n--) {
+                    const previous = lines[n - 1];
+                    budget -= previous.length + 1;
+                    if (budget < 0)
+                        break;
+                    if (/^\s*(?:export\s+)?(?:const|let|var)\b/u.test(previous)) {
+                        if (/^\s*(?:export\s+)?(?:const|let|var)\s+[$_\p{ID_Start}][$_\p{ID_Continue}]*\s*:/u.test(previous)) {
+                            result.snippetStartLine = Math.min(result.snippetStartLine, n);
+                        }
+                        break;
+                    }
+                }
+            }
+            const excerpt = lines.slice(result.snippetStartLine - 1, original.line + 2);
+            // sourcesContent can itself be a minified bundle. Do not copy entire bundles per heap node.
+            result.snippet = excerpt.map((line) => (line.length > 2000 ? line.slice(0, 2000) + '…' : line)).join('\n');
+            if (!result.error && !result.embeddedSource && !result.url && project.origin?.kind === 'git')
+                result.error =
+                    'Source located; a remote link requires matching committed file bytes and a supported repository link format.';
+        }
+        catch (error) {
+            result.error = error instanceof Error ? error.message : String(error);
+        }
+        this.cache[key] = result;
+        return result;
+    }
+    snapshot(content, instanceId, traceSha256, failures = []) {
+        const data = JSON.parse(content);
+        const meta = data.snapshot?.meta;
+        const fields = meta?.location_fields ?? [];
+        const nodeFields = meta?.node_fields ?? [];
+        const width = nodeFields.length;
+        const objectField = fields.indexOf('object_index');
+        const scriptField = fields.indexOf('script_id');
+        const offsetField = fields.indexOf('source_offset');
+        const lineField = fields.indexOf('line');
+        const columnField = fields.indexOf('column');
+        const nodes = {};
+        const chains = [];
+        const byPosition = new Map();
+        const locations = width && objectField >= 0 && scriptField >= 0 && Array.isArray(data.locations) ? data.locations : [];
+        const scripts = new Map();
+        const sourceTable = data.primjs_sources;
+        if (sourceTable?.version === 1 && Array.isArray(sourceTable.fields) && Array.isArray(sourceTable.scripts)) {
+            const idField = sourceTable.fields.indexOf('script_id');
+            const nameField = sourceTable.fields.indexOf('name');
+            if (idField >= 0 && nameField >= 0) {
+                for (let i = 0; i + sourceTable.fields.length <= sourceTable.scripts.length; i += sourceTable.fields.length) {
+                    const id = sourceTable.scripts[i + idField];
+                    const name = data.strings?.[sourceTable.scripts[i + nameField]];
+                    if (Number.isSafeInteger(id) && id >= 0 && typeof name === 'string')
+                        scripts.set(id, name);
+                }
+            }
+        }
+        const runtimeMatches = {};
+        const sha256 = instanceId !== undefined && (failures.length || this.manifest.artifacts.some((a) => a.snapshotBindings?.length))
+            ? hash(content)
+            : undefined;
+        const byScript = new Map();
+        const failureById = new Map();
+        for (const [id, name] of scripts) {
+            const candidates = this.candidates(name, id, instanceId, sha256, traceSha256);
+            if (!candidates.length) {
+                const reasons = failures.filter((r) => r.instanceId === instanceId && r.snapshotSha256 === sha256 && r.scriptId === id && r.filename === name);
+                if (reasons.length)
+                    failureById.set(id, reasons
+                        .map((r) => `${r.projectId}: ${r.failure} (${r.matched} matched, ${r.mismatched} conflicting definitions). ${r.reason}`)
+                        .join(' '));
+            }
+            byScript.set(id, candidates);
+            if (!candidates.some((artifact) => this.manifest.projects.find((project) => project.id === artifact.projectId)?.lynx))
+                continue;
+            const offsets = new Set();
+            let records = 0;
+            for (let i = 0; i < locations.length && i + fields.length <= locations.length; i += fields.length) {
+                if (locations[i + scriptField] === id) {
+                    records++;
+                    if (offsetField >= 0)
+                        offsets.add(locations[i + offsetField]);
+                }
+            }
+            if (!records)
+                continue; // An unused script-table entry has no locations to resolve.
+            const evidence = candidates.map((artifact) => {
+                let matched = 0;
+                try {
+                    matched = [...offsets].filter((offset) => this.offsets(artifact).has(offset)).length;
+                }
+                catch {
+                    /* Unsupported JS cannot prove a match. */
+                }
+                return {
+                    script: artifact.script,
+                    sha256: artifact.scriptSha256,
+                    bytes: this.script(artifact).length,
+                    matched,
+                    total: offsets.size,
+                };
+            });
+            const valid = evidence.filter((candidate) => candidate.total >= 3 && candidate.matched === candidate.total);
+            const rebuildCore = !valid.length &&
+                /(?:^|\/)lynx_core(?:_dev)?\.js(?:[?#].*)?$/.test(name) &&
+                evidence.some((candidate) => candidate.matched >= 3 && candidate.matched < candidate.total);
+            runtimeMatches[id] = {
+                candidates: evidence,
+                ...(rebuildCore ? { nextAction: 'rebuild-core-from-revision' } : {}),
+                ...(valid.length === 1
+                    ? { selected: valid[0].script }
+                    : {
+                        error: valid.length > 1
+                            ? 'Ambiguous Lynx runtime variant: multiple builds match snapshot function offsets.'
+                            : rebuildCore
+                                ? 'Partial core match. Check capture evidence and the SDK platform actually built first, then regenerate inputs if needed and recheck the same revision.'
+                                : 'Lynx runtime candidate does not match all snapshot function offsets (at least three required).',
+                    }),
+            };
+        }
+        const locatedScripts = new Set();
+        for (let i = 0; i < locations.length && i + fields.length <= locations.length; i += fields.length) {
+            const index = locations[i + objectField] / width;
+            if (!Number.isSafeInteger(index) || index < 0 || index >= data.snapshot.node_count)
+                continue;
+            // Location metadata applies to code/bytecode nodes too. Shared positions
+            // reuse the same cache entry regardless of the heap object's type.
+            const scriptId = locations[i + scriptField];
+            const script = scripts.get(scriptId) ?? `script_id:${scriptId}`;
+            if (!Number.isSafeInteger(scriptId) || scriptId < 0)
+                continue;
+            scripts.set(scriptId, script);
+            const location = { script, scriptId };
+            if (offsetField >= 0)
+                location.offset = locations[i + offsetField];
+            else if (lineField >= 0 && columnField >= 0) {
+                location.generatedLine = locations[i + lineField] + 1;
+                location.generatedColumn = locations[i + columnField];
+            }
+            else
+                continue;
+            const resolved = this.resolve(location, byScript.get(scriptId) ?? [], runtimeMatches[scriptId], failureById.get(scriptId));
+            if (resolved.chain) {
+                let compact = byPosition.get(resolved.chain);
+                if (!compact) {
+                    const { chain, ...rest } = resolved;
+                    compact = { ...rest, chainId: chains.length };
+                    chains.push(chain);
+                    byPosition.set(chain, compact);
+                }
+                nodes[index] = compact;
+            }
+            else
+                nodes[index] = resolved;
+            locatedScripts.add(scriptId);
+        }
+        const bindings = {};
+        for (const [id, script] of scripts) {
+            const candidates = (byScript.get(id) ?? []).map(({ projectId, script }) => ({
+                projectId,
+                script,
+            }));
+            const runtime = runtimeMatches[id];
+            const eligible = candidates.filter((candidate) => !runtime || candidate.script === runtime.selected);
+            bindings[id] = {
+                script,
+                candidates,
+                ...(locatedScripts.has(id) && eligible.length === 1 ? { selected: eligible[0] } : {}),
+            };
+        }
+        return {
+            nodes,
+            ...(chains.length ? { chains } : {}),
+            ...(Object.keys(bindings).length ? { bindings } : {}),
+            ...(Object.keys(runtimeMatches).length ? { runtimeMatches } : {}),
+        };
+    }
+    save() {
+        const temporary = `${this.cachePath}.${process.pid}.tmp`;
+        fs.writeFileSync(temporary, JSON.stringify({ version: SOURCE_CACHE_VERSION, digest: this.manifest.digest, entries: this.cache }));
+        fs.renameSync(temporary, this.cachePath);
+    }
+}
+exports.FrontendSourceResolver = FrontendSourceResolver;
+//# sourceMappingURL=frontend_sources.js.map
+
+/***/ },
+
+/***/ 8634
+(__unused_webpack_module, exports, __webpack_require__) {
+
+"use strict";
+
+var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    var desc = Object.getOwnPropertyDescriptor(m, k);
+    if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+      desc = { enumerable: true, get: function() { return m[k]; } };
+    }
+    Object.defineProperty(o, k2, desc);
+}) : (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    o[k2] = m[k];
+}));
+var __setModuleDefault = (this && this.__setModuleDefault) || (Object.create ? (function(o, v) {
+    Object.defineProperty(o, "default", { enumerable: true, value: v });
+}) : function(o, v) {
+    o["default"] = v;
+});
+var __importStar = (this && this.__importStar) || (function () {
+    var ownKeys = function(o) {
+        ownKeys = Object.getOwnPropertyNames || function (o) {
+            var ar = [];
+            for (var k in o) if (Object.prototype.hasOwnProperty.call(o, k)) ar[ar.length] = k;
+            return ar;
+        };
+        return ownKeys(o);
+    };
+    return function (mod) {
+        if (mod && mod.__esModule) return mod;
+        var result = {};
+        if (mod != null) for (var k = ownKeys(mod), i = 0; i < k.length; i++) if (k[i] !== "default") __createBinding(result, mod, k[i]);
+        __setModuleDefault(result, mod);
+        return result;
+    };
+})();
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.pairGeckoMaps = pairGeckoMaps;
+// Copyright 2026 The Lynx Authors. All rights reserved.
+// Licensed under the Apache License, Version 2.0.
+const crypto_1 = __webpack_require__(6982);
+const fs = __importStar(__webpack_require__(9896));
+const path = __importStar(__webpack_require__(6928));
+/** Only share map bytes. Release outcomes, source projects and preflights stay independent. */
+function pairGeckoMaps(projects, base, gecko) {
+    if (!gecko || !['cn', 'row'].includes(gecko.region ?? ''))
+        return projects;
+    const releases = gecko.resources.filter((r) => r.state === 'partial' || r.state === 'prepared');
+    const verified = new Map();
+    const available = (a) => {
+        if (!a.localFile ||
+            !path.isAbsolute(a.localFile) ||
+            fs.statSync(a.localFile, { throwIfNoEntry: false })?.size !== a.sizeBytes)
+            return false;
+        if (!verified.has(a.localFile))
+            verified.set(a.localFile, (0, crypto_1.createHash)('sha256').update(fs.readFileSync(a.localFile)).digest('hex'));
+        return verified.get(a.localFile) === a.sha256;
+    };
+    return projects.map((p) => {
+        const owners = releases.filter((r) => r.projectId === p.id);
+        if (p.lynx || !p.artifactFiles || owners.length !== 1)
+            return p;
+        const owner = owners[0];
+        return {
+            ...p,
+            artifactFiles: p.artifactFiles.map((file) => {
+                if (!Array.isArray(file.snapshotChecks) || file.map)
+                    return file;
+                const scripts = owner.artifacts.filter((a) => a.kind === 'javascript' && a.localFile === path.resolve(base, file.script));
+                const js = scripts[0];
+                if (scripts.length !== 1 || !js || !available(js))
+                    return file;
+                const mapsFor = (r) => r.artifacts.filter((a) => a.kind === 'sourcemap' && (a.jsPath ?? a.path.replace(/\.map$/, '')) === js.path);
+                const ownMaps = mapsFor(owner);
+                if (ownMaps.length)
+                    return ownMaps.length === 1 && available(ownMaps[0]) ? { ...file, map: ownMaps[0].localFile } : file;
+                const template = owner.artifacts.find((a) => a.kind === 'template');
+                if (!template || !available(template))
+                    return file;
+                const peers = releases.filter((r) => r.gecko_channel === owner.gecko_channel &&
+                    r.gecko_bundle === owner.gecko_bundle &&
+                    r.res_version !== owner.res_version &&
+                    r.artifacts.some((a) => a.kind === 'template' && a.sha256 === template.sha256 && available(a)) &&
+                    r.artifacts.some((a) => a.kind === 'javascript' && a.path === js.path && a.sha256 === js.sha256 && available(a)));
+                const candidates = peers.flatMap((r) => mapsFor(r).map((m) => ({ r, m })));
+                if (new Set(candidates.map((c) => c.m.sha256)).size !== 1)
+                    return file;
+                const donor = candidates.find((c) => available(c.m));
+                return donor ? { ...file, map: donor.m.localFile, mapFromResVersion: donor.r.res_version } : file;
+            }),
+        };
+    });
+}
+//# sourceMappingURL=gecko_map_pairing.js.map
+
+/***/ },
+
+/***/ 8298
+(module) {
+
+"use strict";
+
+// Edges are emitted parent first. One pass proves that every indexed node has
+// a unique, acyclic path to this owner. Expand only the displayed samples.
+function holderTree(owner, nodeCount) {
+    const parents = new Map([[owner.node.ord, null]]);
+    if (!Array.isArray(owner.edges))
+        throw new Error('Invalid holder tree');
+    for (const e of owner.edges) {
+        if (!e || !parents.has(e.from_ord) || parents.has(e.to_ord) ||
+            !Number.isSafeInteger(e.to_ord) || e.to_ord < 0 || e.to_ord >= nodeCount ||
+            !Number.isSafeInteger(e.index) || e.index < 0 || typeof e.name !== 'string' ||
+            typeof e.type !== 'string' || e.type === 'weak')
+            throw new Error('Invalid holder tree edge');
+        parents.set(e.to_ord, e);
+    }
+    return parents;
+}
+function holderPath(parents, ord) {
+    const path = [];
+    for (let edge = parents.get(ord); edge; edge = parents.get(edge.from_ord))
+        path.push(edge);
+    return path.reverse();
+}
+module.exports = { holderTree, holderPath };
+//# sourceMappingURL=holder-tree.js.map
+
+/***/ },
+
+/***/ 2095
+(__unused_webpack_module, exports, __webpack_require__) {
+
+"use strict";
+
+// Copyright 2026 The Lynx Authors. All rights reserved.
+// Licensed under the Apache License Version 2.0.
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.readCapturePlatform = readCapturePlatform;
+exports.checkBuildPlatform = checkBuildPlatform;
+exports.prepareBuildPlatform = prepareBuildPlatform;
+exports.checkBuildTrace = checkBuildTrace;
+const node_child_process_1 = __webpack_require__(1421);
+const node_crypto_1 = __webpack_require__(7598);
+const node_fs_1 = __webpack_require__(3024);
+const node_util_1 = __webpack_require__(7975);
+const query_trace_platform_1 = __webpack_require__(3002);
+async function readCapturePlatform(tq) {
+    const hash = (0, node_crypto_1.createHash)('sha256');
+    for await (const bytes of (0, node_fs_1.createReadStream)(tq.sourceTracePath))
+        hash.update(bytes);
+    return { traceSha256: hash.digest('hex'), ...(await (0, query_trace_platform_1.queryTracePlatform)(tq)) };
+}
+const token = (value) => typeof value === 'string' && /^[a-z][a-z0-9_-]*$/.test(value);
+const git = (root, ...args) => (0, node_child_process_1.execFileSync)('git', ['-C', root, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trimEnd();
+/** Shared by the pre-build gate and manifest (re)validation. Never use the host, URL or filename. */
+function checkBuildPlatform(proof, target, root, head) {
+    const fail = (reason) => {
+        throw new Error(`Lynx build platform blocked: ${reason}`);
+    };
+    if (!proof ||
+        !proof.capture ||
+        !Array.isArray(proof.capture.evidence) ||
+        proof.capture.evidence.some((fact) => !fact || typeof fact.key !== 'string' || typeof fact.value !== 'string') ||
+        !/^[a-f0-9]{64}$/.test(proof.capture.traceSha256))
+        return fail('missing Trace evidence; run lynx-source-version --path and lynx-build-check before building.');
+    const { capture, userCapture, sdkRule } = proof;
+    if (proof.commit !== head)
+        return fail('SDK checkout changed since lynx-build-check.');
+    if (!token(target) || target !== proof.target)
+        return fail(`planned target ${proof.target} differs from manifest target ${target}.`);
+    const { platform, status } = (0, query_trace_platform_1.classifyTracePlatform)(capture.evidence);
+    if (status !== capture.status || platform !== capture.platform || status === 'conflict')
+        return fail('conflicting capture evidence; resolve the Trace/device scope before building.');
+    if (userCapture && (status !== 'unknown' || !token(userCapture.platform) || !userCapture.statement?.trim()))
+        return fail('a user capture statement can only resolve unknown Trace evidence.');
+    const captured = platform ?? userCapture?.platform;
+    if (!captured)
+        return fail('unknown capture platform; obtain the recording device/platform before building.');
+    if (userCapture && (0, query_trace_platform_1.conflictsWithKernel)(capture.evidence, captured))
+        return fail('the stated recording device conflicts with the recorded kernel.');
+    if (!sdkRule && captured === target)
+        return;
+    const match = /^([\w./-]+):([1-9]\d*)$/.exec(sdkRule ?? '');
+    if (!match || match[1].split('/').some((p) => !p || p === '..' || p === '.'))
+        return fail(`capture=${captured}, target=${target}; a committed capture-platform SDK rule (path:line) is required.`);
+    // A line in an unrelated platform's packager cannot justify the mismatch. Read the selected commit, not local edits.
+    const segments = match[1].toLowerCase().split('/');
+    const scopes = captured === 'harmony'
+        ? ['harmony', 'harmonyos', 'ohos']
+        : captured === 'macos'
+            ? ['mac', 'macos', 'osx']
+            : [captured];
+    if (!scopes.some((name) => segments.includes(name)))
+        return fail(`${sdkRule} is not scoped to the ${captured} SDK.`);
+    const line = git(root, 'show', `${head}:${match[1]}`).split('\n')[Number(match[2]) - 1] ?? '';
+    if (/^\s*(?:#|\/\/|\/\*|\*)/.test(line) ||
+        !new RegExp(`(?:--platform(?:=|\\s+|["']\\s*,\\s*)["']?|\\bbuild:)${target}(?=[\\s"'\\x60,;)]|$)`).test(line))
+        return fail(`${sdkRule} at ${head} does not invoke target ${target}.`);
+}
+function prepareBuildPlatform(capture, target, root, sdkRule, userCapture) {
+    if ((0, node_fs_1.realpathSync)(root) !== (0, node_fs_1.realpathSync)(git(root, 'rev-parse', '--show-toplevel')))
+        throw new Error('lynx-build-check --checkout must be the selected SDK repository root.');
+    const commit = git(root, 'rev-parse', 'HEAD');
+    const proof = { capture, target, commit, ...(sdkRule && { sdkRule }), ...(userCapture && { userCapture }) };
+    checkBuildPlatform(proof, target, root, commit);
+    return proof;
+}
+function checkBuildTrace(projects, trace) {
+    for (const project of projects) {
+        const capture = project.lynx?.buildPlatform?.capture;
+        if (!capture || capture.traceSha256 !== (typeof trace === 'string' ? trace : trace.traceSha256))
+            throw new Error('Lynx build platform evidence belongs to a different Trace; repeat source preflight for this Trace.');
+        if (typeof trace !== 'string' && !(0, node_util_1.isDeepStrictEqual)(capture, trace))
+            throw new Error('Lynx capture platform does not match the live Trace metadata; repeat source preflight.');
+    }
+}
+//# sourceMappingURL=lynx_build_platform.js.map
+
+/***/ },
+
+/***/ 9423
+(__unused_webpack_module, exports, __webpack_require__) {
+
+"use strict";
+
+// Copyright 2026 The Lynx Authors. All rights reserved.
+// Licensed under the Apache License Version 2.0.
+var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    var desc = Object.getOwnPropertyDescriptor(m, k);
+    if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+      desc = { enumerable: true, get: function() { return m[k]; } };
+    }
+    Object.defineProperty(o, k2, desc);
+}) : (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    o[k2] = m[k];
+}));
+var __setModuleDefault = (this && this.__setModuleDefault) || (Object.create ? (function(o, v) {
+    Object.defineProperty(o, "default", { enumerable: true, value: v });
+}) : function(o, v) {
+    o["default"] = v;
+});
+var __importStar = (this && this.__importStar) || (function () {
+    var ownKeys = function(o) {
+        ownKeys = Object.getOwnPropertyNames || function (o) {
+            var ar = [];
+            for (var k in o) if (Object.prototype.hasOwnProperty.call(o, k)) ar[ar.length] = k;
+            return ar;
+        };
+        return ownKeys(o);
+    };
+    return function (mod) {
+        if (mod && mod.__esModule) return mod;
+        var result = {};
+        if (mod != null) for (var k = ownKeys(mod), i = 0; i < k.length; i++) if (k[i] !== "default") __createBinding(result, mod, k[i]);
+        __setModuleDefault(result, mod);
+        return result;
+    };
+})();
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.composeLynxCoreMap = composeLynxCoreMap;
+const crypto_1 = __webpack_require__(6982);
+const fs = __importStar(__webpack_require__(9896));
+const path = __importStar(__webpack_require__(6928));
+const url_1 = __webpack_require__(7016);
+const source_map_js_1 = __webpack_require__(2427);
+const frontend_sources_1 = __webpack_require__(8078);
+const sha256 = (bytes) => (0, crypto_1.createHash)('sha256').update(bytes).digest('hex');
+function sourcePath(source, mapFile) {
+    if (source.startsWith('file:'))
+        return (0, url_1.fileURLToPath)(source);
+    return path.resolve(path.dirname(mapFile), decodeURIComponent(source));
+}
+/** Preserve the original source base when writing a map beside neither of its inputs. */
+function rebaseSource(source, mapFile) {
+    if (/^[\w+.-]+:/.test(source))
+        return source;
+    return path.resolve(path.dirname(mapFile), source);
+}
+function coreIntermediate(source, mapFile, dist) {
+    if (!source.endsWith('.js') || (/^[\w+.-]+:/.test(source) && !source.startsWith('file:')))
+        return;
+    try {
+        const resolved = sourcePath(source, mapFile);
+        if ((0, frontend_sources_1.contained)(dist, resolved))
+            return resolved;
+        // The bundle may have been moved out of the build checkout (e.g. extracted from an APK).
+        const suffix = /(?:^|\/)js_libraries\/lynx-core\/dist\/(.+\.js)$/.exec(resolved)?.[1];
+        if (suffix)
+            return path.join(dist, suffix);
+    }
+    catch {
+        // A path that cannot be decoded is not a candidate for composition.
+    }
+    return undefined;
+}
+function verifyIntermediate(file, core, expected) {
+    const evidence = { file, originalMappings: 0, composedMappings: 0 };
+    const fail = (reason) => ({ evidence: { ...evidence, reason } });
+    if (expected === null)
+        return fail('missing-bundle-sourcesContent');
+    evidence.bundleSourceSha256 = sha256(expected);
+    const dist = path.join(core, 'dist');
+    if (!fs.statSync(file, { throwIfNoEntry: false })?.isFile())
+        return fail('missing-intermediate-js');
+    if (!(0, frontend_sources_1.contained)(dist, fs.realpathSync(file)))
+        return fail('intermediate-js-outside-core-dist');
+    const js = fs.readFileSync(file);
+    const emitted = js.toString('utf8');
+    // tsc adds only this final comment when emitting an external map. Preserve the preceding newline.
+    const withoutMap = emitted.replace(/(?<=\n|\r)\/\/[#@][ \t]*sourceMappingURL=[^\r\n]*(?:\r\n|\r|\n)?$/, '');
+    const bundleSource = Buffer.from(expected);
+    const compared = js.equals(bundleSource) || !js.equals(Buffer.from(emitted)) ? js : Buffer.from(withoutMap);
+    evidence.emittedSourceSha256 = sha256(js);
+    evidence.comparedSourceSha256 = sha256(compared);
+    if (!compared.equals(bundleSource))
+        return fail('intermediate-js-byte-mismatch');
+    const map = `${file}.map`;
+    if (!fs.statSync(map, { throwIfNoEntry: false })?.isFile())
+        return fail('missing-intermediate-map');
+    if (!(0, frontend_sources_1.contained)(dist, fs.realpathSync(map)))
+        return fail('intermediate-map-outside-core-dist');
+    evidence.map = map;
+    const mapBytes = fs.readFileSync(map);
+    evidence.mapSha256 = sha256(mapBytes);
+    try {
+        const raw = JSON.parse(mapBytes.toString('utf8'));
+        if (Number(raw.version) !== 3 || raw.file !== path.basename(file) || !raw.mappings) {
+            return fail('invalid-intermediate-map');
+        }
+        const consumer = new source_map_js_1.SourceMapConsumer(raw);
+        consumer.eachMapping(() => undefined);
+        const sources = new Map();
+        for (const source of consumer.sources) {
+            const content = consumer.sourceContentFor(source, true);
+            if (content === null)
+                continue;
+            const ts = (0, frontend_sources_1.findSource)(core, source, content, map);
+            if (ts &&
+                (0, frontend_sources_1.contained)(path.join(core, 'src'), ts) &&
+                /\.(?:ts|tsx|mts|cts)$/.test(ts) &&
+                fs.readFileSync(ts).equals(Buffer.from(content))) {
+                sources.set(source, { file: ts, content });
+            }
+        }
+        if (!sources.size)
+            return fail('missing-or-mismatched-typescript-sources');
+        return { evidence, consumer, sources };
+    }
+    catch {
+        return fail('invalid-intermediate-map');
+    }
+}
+/** Compose only byte-verified core dist → TypeScript hops. Leave all other positions intact. */
+function composeLynxCoreMap(script, coreDir, output, inputMap) {
+    const core = fs.realpathSync(coreDir);
+    const scriptBytes = fs.readFileSync(script);
+    const input = (0, frontend_sources_1.loadSourceMap)(script, inputMap);
+    if (!input || Number(input.raw.version) !== 3 || !input.raw.mappings) {
+        throw new Error(`No usable source map for runtime script: ${script}`);
+    }
+    const original = new source_map_js_1.SourceMapConsumer(input.raw);
+    const composed = new source_map_js_1.SourceMapGenerator({ file: path.basename(script) });
+    const intermediates = new Map();
+    const originalSources = new Map(original.sources.map((source) => {
+        const content = original.sourceContentFor(source, true);
+        const file = coreIntermediate(source, input.file, path.join(core, 'dist'));
+        if (file)
+            intermediates.set(source, verifyIntermediate(file, core, content));
+        return [source, { file: rebaseSource(source, input.file), content }];
+    }));
+    original.eachMapping(({ generatedLine, generatedColumn, originalLine, originalColumn, source, name }) => {
+        const generated = { line: generatedLine, column: generatedColumn };
+        if (source === null || originalLine === null || originalColumn === null) {
+            composed.addMapping({ generated });
+            return;
+        }
+        const position = { line: originalLine, column: originalColumn };
+        const intermediate = intermediates.get(source);
+        if (intermediate) {
+            intermediate.evidence.originalMappings++;
+            const next = intermediate.consumer?.originalPositionFor(position);
+            const ts = next?.source && intermediate.sources?.get(next.source);
+            if (ts && typeof next.line === 'number' && typeof next.column === 'number') {
+                composed.addMapping({
+                    generated,
+                    original: { line: next.line, column: next.column },
+                    source: ts.file,
+                    name: next.name ?? name,
+                });
+                composed.setSourceContent(ts.file, ts.content);
+                intermediate.evidence.composedMappings++;
+                return;
+            }
+        }
+        const first = originalSources.get(source);
+        if (!first)
+            throw new Error(`Source map references an unknown source: ${source}`);
+        composed.addMapping({ generated, original: position, source: first.file, name });
+        composed.setSourceContent(first.file, first.content);
+    });
+    const sources = [...intermediates].map(([source, { evidence }]) => ({
+        source,
+        ...evidence,
+        ...(evidence.originalMappings > evidence.composedMappings
+            ? { reason: evidence.reason ?? 'unmapped-or-unverified-typescript-position' }
+            : {}),
+    }));
+    const map = composed.toString();
+    const inputMapSha256 = sha256(input.inlineMap ? scriptBytes : fs.readFileSync(input.file));
+    fs.mkdirSync(path.dirname(output), { recursive: true });
+    fs.writeFileSync(output, map, { flag: 'wx' });
+    return {
+        status: !sources.length
+            ? 'no-core-dist-sources'
+            : sources.some((s) => s.originalMappings > s.composedMappings)
+                ? 'partial'
+                : 'composed',
+        script,
+        scriptSha256: sha256(scriptBytes),
+        inputMap: input.file,
+        inputMapSha256,
+        inlineInputMap: !!input.inlineMap,
+        outputMap: output,
+        outputMapSha256: sha256(map),
+        sources,
+    };
+}
+//# sourceMappingURL=lynx_core_map.js.map
+
+/***/ },
+
+/***/ 8801
+(__unused_webpack_module, exports) {
+
+"use strict";
+
+// Copyright 2026 The Lynx Authors. All rights reserved.
+// Licensed under the Apache License Version 2.0.
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.MINIMUM_TRACE_LYNX_VERSION = exports.LYNX_SOURCE_REPOSITORIES = void 0;
+exports.traceLynxVersionInvalidReason = traceLynxVersionInvalidReason;
+exports.canonicalRepositoryUrl = canonicalRepositoryUrl;
+exports.isLynxSourceRepository = isLynxSourceRepository;
+exports.requestedLynxSource = requestedLynxSource;
+exports.queryLynxEngineVersions = queryLynxEngineVersions;
+exports.LYNX_SOURCE_REPOSITORIES = [
+    { kind: 'internal', url: 'https://code.byted.org/lynx/template-assembler', sourceRoot: 'lynx/' },
+    { kind: 'oss', url: 'https://github.com/lynx-family/lynx.git', sourceRoot: './' },
+];
+const TRACE_LYNX_VERSION_FLOOR = [4, 5, 0];
+exports.MINIMUM_TRACE_LYNX_VERSION = TRACE_LYNX_VERSION_FLOOR.join('.');
+/** Only Trace-derived versions use this floor; explicit source selections remain authoritative. */
+function traceLynxVersionInvalidReason(version) {
+    const match = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.exec(version);
+    if (!match)
+        return 'invalid-format';
+    const parts = [Number(match[1]), Number(match[2]), Number(match[3])];
+    if (!parts.every(Number.isSafeInteger) || match[4]?.split('.').some((part) => /^0\d+$/.test(part)))
+        return 'invalid-format';
+    for (const index of [0, 1, 2]) {
+        if (parts[index] < TRACE_LYNX_VERSION_FLOOR[index])
+            return 'below-minimum';
+        if (parts[index] > TRACE_LYNX_VERSION_FLOOR[index])
+            return undefined;
+    }
+    // A prerelease of 4.5.0 precedes the supported 4.5.0 release.
+    return match[4] ? 'below-minimum' : undefined;
+}
+/** Compare supported Git transports without changing the recorded or fetched URL. */
+function canonicalRepositoryUrl(url) {
+    return url
+        .replace(/^git@([^/:]+):/, 'https://$1/')
+        .replace(/^ssh:\/\/git@([^/:]+)(?::22)?\//, 'https://$1/')
+        .replace(/\.git\/?$/, '')
+        .replace(/\/$/, '');
+}
+function isLynxSourceRepository(url) {
+    return exports.LYNX_SOURCE_REPOSITORIES.some((repository) => canonicalRepositoryUrl(repository.url) === canonicalRepositoryUrl(url));
+}
+/** An explicit user selection wins without consulting possibly local-build Trace metadata. */
+function requestedLynxSource(options) {
+    const selections = [
+        options.lynxVersion && { kind: 'version', requested: options.lynxVersion },
+        options.lynxCommit && { kind: 'commit', requested: options.lynxCommit },
+        options.lynxBranch && { kind: 'branch', requested: options.lynxBranch },
+    ].filter((selection) => !!selection);
+    if (selections.length > 1)
+        throw new Error('Specify only one Lynx version, commit or branch.');
+    const selected = selections[0];
+    if (options.lynxVersionRef !== undefined && selected?.kind !== 'version') {
+        throw new Error('A Lynx version ref requires --lynx-version.');
+    }
+    if (!selected)
+        return undefined;
+    const requested = selected.requested.trim();
+    const ref = selected.kind === 'version' ? (options.lynxVersionRef ?? `A_${requested}`).trim() : requested;
+    if ([requested, ref].some((value) => !value || value.startsWith('-') || /[\s~^:?*[\\]/.test(value))) {
+        throw new Error('Invalid Lynx source revision.');
+    }
+    return { ...selected, requested, ref };
+}
+/** This is a preparatory version query, not a memory analysis. Preserve multiple recorded versions. */
+async function queryLynxEngineVersions(traceQuery) {
+    const rows = await traceQuery.query(`
+    SELECT s.id AS slice_id, a.display_value AS version
+    FROM slice s JOIN args a ON s.arg_set_id = a.arg_set_id
+    WHERE s.name = 'LynxEngineVersion'
+      AND a.key IN ('version', 'debug.version', 'args.version')
+    ORDER BY s.ts, s.id
+  `);
+    const candidates = new Map();
+    for (const row of rows) {
+        if (row['version'] === undefined || row['version'] === null)
+            continue;
+        const version = String(row['version']).trim();
+        if (!version)
+            continue;
+        let candidate = candidates.get(version);
+        if (!candidate) {
+            const invalidReason = traceLynxVersionInvalidReason(version);
+            candidate = {
+                version,
+                ref: invalidReason ? null : `A_${version}`,
+                status: invalidReason ? 'invalid' : 'candidate',
+                ...(invalidReason ? { invalidReason } : {}),
+                sliceIds: [],
+            };
+            candidates.set(version, candidate);
+        }
+        const sliceId = Number(row['slice_id']);
+        if (Number.isSafeInteger(sliceId) && !candidate.sliceIds.includes(sliceId))
+            candidate.sliceIds.push(sliceId);
+    }
+    return [...candidates.values()];
+}
+//# sourceMappingURL=lynx_source_selection.js.map
+
+/***/ },
+
+/***/ 7021
+(__unused_webpack_module, exports, __webpack_require__) {
+
+"use strict";
+
+// Copyright 2026 The Lynx Authors. All rights reserved.
+// Licensed under the Apache License Version 2.0.
+var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    var desc = Object.getOwnPropertyDescriptor(m, k);
+    if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+      desc = { enumerable: true, get: function() { return m[k]; } };
+    }
+    Object.defineProperty(o, k2, desc);
+}) : (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    o[k2] = m[k];
+}));
+var __setModuleDefault = (this && this.__setModuleDefault) || (Object.create ? (function(o, v) {
+    Object.defineProperty(o, "default", { enumerable: true, value: v });
+}) : function(o, v) {
+    o["default"] = v;
+});
+var __importStar = (this && this.__importStar) || (function () {
+    var ownKeys = function(o) {
+        ownKeys = Object.getOwnPropertyNames || function (o) {
+            var ar = [];
+            for (var k in o) if (Object.prototype.hasOwnProperty.call(o, k)) ar[ar.length] = k;
+            return ar;
+        };
+        return ownKeys(o);
+    };
+    return function (mod) {
+        if (mod && mod.__esModule) return mod;
+        var result = {};
+        if (mod != null) for (var k = ownKeys(mod), i = 0; i < k.length; i++) if (k[i] !== "default") __createBinding(result, mod, k[i]);
+        __setModuleDefault(result, mod);
+        return result;
+    };
+})();
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.memoryReportPaths = memoryReportPaths;
+exports.writeMemoryAnalysisData = writeMemoryAnalysisData;
+exports.generateMemoryAnalysisArtifacts = generateMemoryAnalysisArtifacts;
+const crypto_1 = __webpack_require__(6982);
+const fs = __importStar(__webpack_require__(9896));
+const os = __importStar(__webpack_require__(857));
+const path = __importStar(__webpack_require__(6928));
+const query_memory_snapshot_1 = __webpack_require__(1919);
+const trace_query_1 = __webpack_require__(2219);
+const memory_analysis_report_1 = __webpack_require__(6422);
+const analysis_run_1 = __webpack_require__(7247);
+const report_source_files_1 = __webpack_require__(8249);
+const frontend_sources_1 = __webpack_require__(8078);
+const source_preparation_1 = __webpack_require__(552);
+const lynx_build_platform_1 = __webpack_require__(2095);
+function memoryReportPaths(output) {
+    const resolved = path.resolve(output);
+    const reportPath = /\.html?$/i.test(resolved) ? resolved : path.join(resolved, 'report.html');
+    return {
+        directory: path.dirname(reportPath),
+        reportPath,
+        dataPath: path.join(path.dirname(reportPath), 'analysis.json'),
+    };
+}
+/** Additional JSON exports keep references relative to their own location. */
+function writeMemoryAnalysisData(result, output, baseDirectory) {
+    const directory = path.dirname(path.resolve(output));
+    const data = structuredClone(result);
+    const relative = (file) => path.relative(directory, path.resolve(baseDirectory, file));
+    if (data.artifacts) {
+        data.artifacts.trace.file = relative(data.artifacts.trace.file);
+        if (data.artifacts.sourceLinks)
+            (0, report_source_files_1.copyReportSourcePages)(Object.values(data.artifacts.sourceLinks), baseDirectory, directory, true);
+        if (data.artifacts.geckoDownloads) {
+            for (const [key, file] of Object.entries(data.artifacts.geckoDownloads)) {
+                data.artifacts.geckoDownloads[key] = relative(file);
+            }
+        }
+    }
+    for (const snapshot of data.snapshots) {
+        if (snapshot.outputPath)
+            snapshot.outputPath = relative(snapshot.outputPath);
+    }
+    for (const analysis of data.residualAnalyses) {
+        if (analysis.reportPath)
+            analysis.reportPath = relative(analysis.reportPath);
+        if (analysis.evidencePath)
+            analysis.evidencePath = relative(analysis.evidencePath);
+        if (analysis.contextPath)
+            analysis.contextPath = relative(analysis.contextPath);
+    }
+    fs.mkdirSync(directory, { recursive: true });
+    fs.writeFileSync(output, JSON.stringify(data, null, 2));
+}
+function packageGeckoDownloads(result, base, directory) {
+    const saved = result.artifacts?.geckoDownloads;
+    const downloads = new Map();
+    for (const release of result.sourcePreparation?.gecko?.resources ?? []) {
+        if (release.state !== 'prepared' && release.state !== 'partial')
+            continue;
+        for (const artifact of release.artifacts ?? []) {
+            const { sha256, sizeBytes, localFile } = artifact;
+            delete artifact.localFile;
+            const file = (0, source_preparation_1.geckoDownloadFile)(artifact);
+            if (!file || downloads.has(file))
+                continue;
+            const previousFile = saved?.[file];
+            for (const input of [localFile, previousFile && path.resolve(base, previousFile)]) {
+                if (!input || !path.isAbsolute(input))
+                    continue;
+                const stat = fs.statSync(input, { throwIfNoEntry: false });
+                if (!stat?.isFile() || stat.size !== sizeBytes)
+                    continue;
+                const bytes = fs.readFileSync(input);
+                if ((0, crypto_1.createHash)('sha256').update(bytes).digest('hex') !== sha256)
+                    continue;
+                const target = path.join(directory, file);
+                if (path.resolve(input) !== target) {
+                    fs.mkdirSync(path.dirname(target), { recursive: true });
+                    fs.writeFileSync(target, bytes);
+                }
+                downloads.set(file, file);
+                break;
+            }
+        }
+    }
+    return downloads.size ? Object.fromEntries(downloads) : undefined;
+}
+/** Make all inspection inputs portable. Paths in analysis.json are directory-relative. */
+async function generateMemoryAnalysisArtifacts(result, output, options = {}) {
+    const paths = memoryReportPaths(output);
+    const base = options.baseDirectory ?? paths.directory;
+    const loaded = options.traceQuery?.sourceTrace;
+    const supplied = options.tracePath && options.tracePath !== loaded?.file
+        ? await (options.traceQuery ?? new trace_query_1.TraceQuery()).resolveTraceSource(options.tracePath)
+        : loaded;
+    const source = supplied?.file ?? (result.artifacts && path.resolve(base, result.artifacts.trace.file));
+    if (!source || !fs.statSync(source).isFile()) {
+        throw new Error('A source Trace is required for a portable report. Use --path <trace> when importing legacy analysis JSON.');
+    }
+    const bytes = fs.readFileSync(source);
+    const sha256 = (0, crypto_1.createHash)('sha256').update(bytes).digest('hex');
+    // A fresh manifest must match the actual Trace even for imports of legacy analysis JSON.
+    if (options.lynx)
+        (0, lynx_build_platform_1.checkBuildTrace)(options.lynx.projects, sha256);
+    if (result.artifacts && sha256 !== result.artifacts.trace.sha256) {
+        throw new Error('Source Trace does not match the analysis Trace SHA-256.');
+    }
+    const assets = [path.resolve(__dirname, '../report-assets'), path.resolve(__dirname, 'report-assets')].find((candidate) => fs.existsSync(path.join(candidate, 'viewer.js')));
+    if (!assets)
+        throw new Error('Report viewer assets are missing. Run the trace-query build including build:report-viewer.');
+    fs.mkdirSync(paths.directory, { recursive: true });
+    const traceFile = 'trace' + (path.extname(source) || '.pftrace');
+    const copy = (sourcePath, relativePath) => {
+        const target = path.join(paths.directory, relativePath);
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        if (path.resolve(sourcePath) !== target)
+            fs.copyFileSync(sourcePath, target);
+        return relativePath;
+    };
+    copy(source, traceFile);
+    fs.cpSync(assets, path.join(paths.directory, 'assets'), { recursive: true });
+    const geckoDownloads = packageGeckoDownloads(result, base, paths.directory);
+    const sourceLinks = result.artifacts?.sourceLinks;
+    if (sourceLinks)
+        (0, report_source_files_1.copyReportSourcePages)(Object.values(sourceLinks), base, paths.directory, true);
+    const sourceUrl = supplied?.sourceUrl ?? result.artifacts?.trace.sourceUrl;
+    result.artifacts = {
+        trace: { file: traceFile, size: bytes.length, sha256, ...(sourceUrl ? { sourceUrl } : {}) },
+        geckoDownloads,
+        sourceLinks,
+    };
+    const embedded = { snapshots: [], vms: result.vms };
+    const sources = (0, frontend_sources_1.combineSources)(options.frontend, options.lynx);
+    const resolver = sources &&
+        new frontend_sources_1.FrontendSourceResolver(sources, path.join(os.tmpdir(), `lynx-source-location-cache-${sources.digest}.json`));
+    if (sources) {
+        result.frontendSources = {
+            digest: sources.digest,
+            warnings: sources.warnings,
+            snapshots: {},
+            projects: sources.projects.map(({ id, root, origin, commit, artifactOrigin, lynx, abandoned, npmReleases, scriptPrefixes }) => ({
+                id,
+                root,
+                origin,
+                commit,
+                artifactOrigin,
+                lynx,
+                abandoned,
+                npmReleases,
+                scriptPrefixes,
+            })),
+            artifacts: sources.artifacts.map(({ sources, intermediateMaps, stops: _stops, ...artifact }) => ({
+                ...artifact,
+                sourceFileCount: new Set([sources, ...Object.values(intermediateMaps ?? {}).map((m) => m.sources)].flatMap((files) => Object.values(files).map((s) => s.file))).size,
+            })),
+        };
+    }
+    let ownedQuery;
+    try {
+        for (const snapshot of result.snapshots) {
+            const item = { ...snapshot };
+            embedded.snapshots.push(item);
+            if (snapshot.chunkCount === 0) {
+                item.contentError =
+                    snapshot.integrity === 'metadata-only'
+                        ? 'Residual memory was cleared; this event has metadata only, with no heap graph.'
+                        : 'No snapshot content was captured in this trace.';
+                continue;
+            }
+            const relativePath = `snapshots/${snapshot.sliceId}.heapsnapshot`;
+            const sourcePath = snapshot.outputPath && path.resolve(base, snapshot.outputPath);
+            if (sourcePath && snapshot.sha256 && fs.existsSync(sourcePath)) {
+                const content = fs.readFileSync(sourcePath, 'utf8');
+                if ((0, crypto_1.createHash)('sha256').update(content).digest('hex') !== snapshot.sha256) {
+                    throw new Error(`Snapshot SHA-256 mismatch: ${snapshot.snapshotId}`);
+                }
+                item.content = content;
+                snapshot.outputPath = copy(sourcePath, relativePath);
+            }
+            else {
+                // Reuse the analysis processor, or initialize lazily on a JSON rerender.
+                if (!options.traceQuery && !ownedQuery) {
+                    ownedQuery = new trace_query_1.TraceQuery();
+                    await ownedQuery.initProcessor(source);
+                }
+                let extracted;
+                try {
+                    extracted = await (0, query_memory_snapshot_1.extractMemorySnapshot)(options.traceQuery ?? ownedQuery, snapshot.snapshotId, path.join(paths.directory, relativePath));
+                }
+                catch (error) {
+                    item.contentError = String(error instanceof Error ? error.message : error);
+                    snapshot.outputPath = undefined;
+                    continue;
+                }
+                if (snapshot.sha256 && extracted.sha256 !== snapshot.sha256) {
+                    throw new Error(`Snapshot SHA-256 mismatch: ${snapshot.snapshotId}`);
+                }
+                item.content = fs.readFileSync(extracted.outputPath, 'utf8');
+                snapshot.outputPath = relativePath;
+            }
+            // Preserve analysis metadata and evidence digests. Packaging is not a new
+            // residual analysis, even when a previously absent heap file is recovered.
+            item.outputPath = snapshot.outputPath;
+            const contentHash = (0, crypto_1.createHash)('sha256').update(item.content).digest('hex');
+            if (resolver) {
+                const bind = () => resolver.snapshot(item.content, snapshot.identityError ? undefined : snapshot.instanceId, sha256, result.sourcePreparation?.frontend?.binding?.unboundScripts);
+                item.sourceLocations = options.timing
+                    ? options.timing.measure(`JS/SourceMap · instance ${snapshot.instanceId ?? '?'} · slice ${snapshot.sliceId}`, bind)
+                    : bind();
+                result.frontendSources.snapshots[snapshot.snapshotId] = {
+                    sha256: contentHash,
+                    locations: item.sourceLocations,
+                };
+            }
+            else {
+                const saved = result.frontendSources?.snapshots[snapshot.snapshotId];
+                if (saved?.sha256 === contentHash)
+                    item.sourceLocations = saved.locations;
+                else if (saved)
+                    delete result.frontendSources.snapshots[snapshot.snapshotId];
+            }
+        }
+    }
+    finally {
+        await ownedQuery?.destroyProcessor();
+    }
+    resolver?.save();
+    for (const analysis of result.residualAnalyses) {
+        if (analysis.analyzerContext) {
+            analysis.contextPath = `snapshots/${analysis.reportAnchor}.context.json`;
+            fs.mkdirSync(path.join(paths.directory, 'snapshots'), { recursive: true });
+            fs.writeFileSync(path.join(paths.directory, analysis.contextPath), JSON.stringify(analysis.analyzerContext, null, 2));
+        }
+        if (analysis.reportPath) {
+            const original = path.resolve(base, analysis.reportPath);
+            if (path.dirname(original) !== paths.directory) {
+                const html = analysis.reportHtml ?? fs.readFileSync(original, 'utf8');
+                const links = Array.from(html.matchAll(/(?:href=|"url":)"(report-sources\/[a-f0-9]{64}\.html)(?:#L[1-9]\d*)?"/g), (m) => m[1]);
+                (0, report_source_files_1.copyReportSourcePages)(links, path.dirname(original), paths.directory);
+            }
+        }
+        if (analysis.reportHtml) {
+            analysis.reportPath = `instance-${analysis.instanceId}.html`;
+            fs.writeFileSync(path.join(paths.directory, analysis.reportPath), analysis.reportHtml);
+            // Large exhaustive allocation reports must not be duplicated in the
+            // parent HTML or analysis JSON; load the portable child file on demand.
+            analysis.reportHtml = undefined;
+        }
+        else if (analysis.reportPath) {
+            analysis.reportPath = copy(path.resolve(base, analysis.reportPath), `instance-${analysis.instanceId}.html`);
+        }
+        if (analysis.evidencePath) {
+            const evidence = JSON.parse(fs.readFileSync(path.resolve(base, analysis.evidencePath), 'utf8'));
+            for (const snapshot of evidence.snapshots ?? []) {
+                const metadata = result.snapshots.find((item) => item.sha256 === snapshot.sha256 && item.outputPath);
+                if (metadata)
+                    snapshot.file = metadata.outputPath;
+            }
+            analysis.evidencePath = `instance-${analysis.instanceId}-evidence.json`;
+            fs.writeFileSync(path.join(paths.directory, analysis.evidencePath), JSON.stringify(evidence, null, 2));
+        }
+    }
+    const manifestPath = options.residualResultsPath ?? path.join(base, 'residual-results.json');
+    if (fs.existsSync(manifestPath)) {
+        const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+        for (const page of manifest.pages) {
+            const analysis = result.residualAnalyses.find((item) => item.id === page.analysisId);
+            if (analysis) {
+                page.evidencePath = analysis.evidencePath;
+                page.reportPath = analysis.reportPath;
+            }
+        }
+        fs.writeFileSync(path.join(paths.directory, 'residual-results.json'), JSON.stringify(manifest, null, 2));
+    }
+    options.beforeRender?.();
+    (0, memory_analysis_report_1.generateMemoryAnalysisReport)(result, paths.reportPath, embedded, () => {
+        options.endRender?.();
+        if (options.timing && result.analysisRun && !result.analysisRun.completedAt)
+            result.analysisRun.steps = options.timing.snapshot();
+        if (options.finishRun)
+            (0, analysis_run_1.finishAnalysis)(result, options.analysisModel);
+    });
+    fs.writeFileSync(paths.dataPath, JSON.stringify(result, null, 2));
+    return paths;
+}
+//# sourceMappingURL=memory_analysis_artifacts.js.map
+
+/***/ },
+
 /***/ 6422
 (__unused_webpack_module, exports, __webpack_require__) {
 
+"use strict";
 
 // Copyright 2026 The Lynx Authors. All rights reserved.
 // Licensed under the Apache License Version 2.0 that can be found in the
@@ -3352,6 +7099,31 @@ Object.defineProperty(exports, "__esModule", ({ value: true }));
 exports.generateMemoryAnalysisReport = generateMemoryAnalysisReport;
 const fs = __importStar(__webpack_require__(9896));
 const path = __importStar(__webpack_require__(6928));
+const trace_url_1 = __webpack_require__(1338);
+const report_source_files_1 = __webpack_require__(8249);
+const source_navigation_1 = __webpack_require__(3067);
+const representative_cuts_1 = __webpack_require__(344);
+const page_metadata_1 = __webpack_require__(5488);
+const retention_coverage_1 = __webpack_require__(6666);
+const source_preparation_1 = __webpack_require__(552);
+// Same built asset for source-based tools and the published dist/ package.
+const { highlightParts, syntaxStyles, sourceFileLabel } = __webpack_require__(8646);
+const MTS_POOL_GROWTH_BYTES = 3 * 1024 * 1024;
+const REPORT_SECTIONS = {
+    'analysis-notes': { zh: '前置说明', en: 'Notes before analysis' },
+    'page-analysis': { zh: '页面实例分析', en: 'Page instance analysis' },
+    'mts-pool': { zh: '异常 MTS 虚拟机缓存池归属', en: 'Abnormal MTS VM pool attribution' },
+    'shared-bts': { zh: '共享的 BTS 虚拟机 Slot 内存', en: 'Shared BTS VM slot memory' },
+    krypton: { zh: 'Graphic内存分析', en: 'Graphic Memory Analysis' },
+    snapshots: { zh: 'JS 引擎堆快照', en: 'JS heap snapshots' },
+    conclusion: { zh: '结论', en: 'Conclusion' },
+    'step-timings': { zh: '步骤耗时', en: 'Step timings' },
+};
+const SNAPSHOT_SUBSECTIONS = {
+    'page-resource-metadata': { zh: '页面资源元信息', en: 'Page resource metadata' },
+    'source-origins': { zh: 'JS 源码来源与绑定状态', en: 'JS source origins and binding status' },
+    'snapshot-inventory': { zh: '快照清单', en: 'Snapshot inventory' },
+};
 function escapeHtml(value) {
     return String(value ?? '')
         .replace(/&/g, '&amp;')
@@ -3389,6 +7161,375 @@ function formatTimestamp(tsMs, traceStartMs) {
     }
     return `${((tsMs - traceStartMs) / 1000).toFixed(3)}s`;
 }
+function residualStatus(analysis) {
+    const labels = {
+        pending: { zh: '待分析', en: 'Pending analysis' },
+        failed: { zh: '分析失败', en: 'Analysis failed' },
+        insufficient: { zh: '证据不足', en: 'Insufficient evidence' },
+        retained: { zh: '存在保活，待核实', en: 'Retained; needs verification' },
+        suspected: { zh: '疑似泄漏', en: 'Suspected leak' },
+        cleared: { zh: '已观察到清零', en: 'Observed cleared' },
+        confirmed: { zh: '泄漏', en: 'Leak' },
+        excluded: { zh: '已排除', en: 'Excluded' },
+        'known-non-leak': { zh: '已知非泄漏', en: 'Known non-leak' },
+    };
+    const label = localized(labels[analysis.status]);
+    return analysis.status === 'confirmed' ? `<span class="confirmed-status">${label}</span>` : label;
+}
+function residualText(value, analysis) {
+    return localized(analysis.translations?.[value] ?? knownCopy(value));
+}
+function findingTitle(finding, analysis, sourceLeak) {
+    const copy = analysis.translations?.[finding.title] ?? knownCopy(finding.title);
+    const suffix = sourceLeak || finding.disposition === 'confirmed'
+        ? /\s*[，,：:·—–-]\s*(?:泄漏|leak)\s*$/i
+        : finding.disposition === 'known-non-leak'
+            ? /\s*[，,：:·—–-]\s*(?:已知非泄漏|非泄漏|known non-leak|non-leak)\s*$/i
+            : undefined;
+    // Remove only a terminal status repeated by the adjacent badge; preserve evidence and translation keys.
+    const title = (text) => (suffix ? text.replace(suffix, '').trim() || text : text);
+    return localized({ zh: title(copy.zh), en: title(copy.en) });
+}
+function findingDisposition(disposition, sourceLeak = false) {
+    const labels = {
+        confirmed: { zh: '泄漏', en: 'Leak' },
+        suspected: { zh: '疑似泄漏', en: 'Suspected leak' },
+        retained: { zh: '存在保活', en: 'Retention observed' },
+        excluded: { zh: '已排除', en: 'Excluded' },
+        information: { zh: '观察信息', en: 'Observation' },
+        'known-non-leak': { zh: '非泄漏', en: 'Non-leak' },
+    };
+    // Source badges are a display policy, not evidence of a confirmed lifecycle violation.
+    const label = localized(sourceLeak && disposition !== 'confirmed' ? { zh: '泄漏', en: 'Leak' } : labels[disposition]);
+    const badgeClasses = {
+        confirmed: 'leak',
+        information: 'observation',
+        'known-non-leak': 'non-leak',
+    };
+    const badgeClass = sourceLeak ? 'leak' : badgeClasses[disposition];
+    return badgeClass ? `<span class="badge ${badgeClass}">${label}</span>` : label;
+}
+function snapshotIntegrity(snapshot) {
+    const labels = {
+        pending: { zh: '未提取', en: 'Not extracted' },
+        complete: { zh: '完整', en: 'Complete' },
+        incomplete: { zh: '不完整', en: 'Incomplete' },
+        'metadata-only': { zh: '仅清零元数据', en: 'Clearing metadata only' },
+    };
+    return localized(labels[snapshot.integrity]);
+}
+function captureReason(reason) {
+    const labels = {
+        first_post_exit_full_gc: { zh: '退出后首次完整 GC', en: 'First full GC after exit' },
+        post_exit_page_count_within_two: { zh: '退出后前两次页面加载', en: 'First two page loads after exit' },
+        residual_cleared: { zh: '残留清零', en: 'Residual cleared' },
+        residual_reappeared: { zh: '残留重新出现', en: 'Residual reappeared' },
+        residual_change_exceeds_20_percent: { zh: '残留变化超过 20%', en: 'Residual changed by more than 20%' },
+    };
+    return labels[reason ?? ''] ? localized(labels[reason ?? '']) : escapeHtml(reason ?? '-');
+}
+function snapshotLink(snapshot, result, label, node) {
+    const text = label ?? escapeHtml(snapshot.snapshotId);
+    if (!result.artifacts ||
+        snapshot.integrity === 'metadata-only' ||
+        snapshot.identityError ||
+        snapshot.chunkCount === 0)
+        return text;
+    const target = node
+        ? ` data-node-index="${escapeHtml(node.nodeIndex)}" data-node-id="${escapeHtml(node.nodeId)}"`
+        : '';
+    return `<a href="#snapshot-${encodeURIComponent(snapshot.snapshotId)}" data-snapshot-viewer data-snapshot-vm="${escapeHtml(snapshot.vmId)}" data-snapshot-id="${escapeHtml(snapshot.snapshotId)}"${target}>${text}</a>`;
+}
+function retentionSectionHeading(title) {
+    return `<h5 class="retention-section-title">${title}</h5>`;
+}
+function retentionPathHtml(finding, analysis, result, files) {
+    const proof = finding.retentionPath;
+    if (!proof)
+        return '';
+    const snapshot = result.snapshots.find((s) => s.snapshotId === proof.snapshotId);
+    if (!snapshot)
+        return '';
+    const nodeLabel = (n) => {
+        const label = finding.representativeObjects?.find((a) => a.snapshotId === proof.snapshotId && a.nodeIndex === n.nodeIndex && a.nodeId === n.nodeId)?.label ?? n.label;
+        return (0, retention_coverage_1.objectIdLabel)(label, n.nodeId);
+    };
+    const link = (n) => snapshotLink(snapshot, result, escapeHtml(nodeLabel(n)), n);
+    const rows = (s) => {
+        const code = highlightParts(s.file, s.rows.map((r) => r.text));
+        return s.rows
+            .map((r, i) => {
+            const line = `${escapeHtml(r.line)}  ${code[i]}`;
+            return r.line === s.line ? `<mark>${line}</mark>` : line;
+        })
+            .join('\n');
+    };
+    const roles = {
+        site: { zh: '注册 / 写入点', en: 'Registration / write site' },
+        trigger: { zh: '直接触发者（堆对象佐证）', en: 'Direct initiator (heap corroborated)' },
+        candidate: { zh: '上游调用候选（未证实执行）', en: 'Possible upstream callers (execution unverified)' },
+    };
+    const originHtml = (origins, gaps) => !origins?.length && !gaps
+        ? ''
+        : `<section class="reference-origin">${retentionSectionHeading(localized({ zh: '这条引用在哪里建立', en: 'Where this reference was established' }))}` +
+            Object.keys(roles)
+                .map((role) => {
+                const items = (origins ?? []).filter((a) => a.role === role);
+                if (!items.length)
+                    return role === 'candidate'
+                        ? ''
+                        : `<p>${localized(roles[role])}：${gaps?.[role] ? residualText(gaps[role], analysis) : localized({ zh: '未定位', en: 'Not established' })}</p>`;
+                return (`<div data-origin-role="${role}"><h6>${localized(roles[role])}</h6>` +
+                    items
+                        .map((a) => `<p>${residualText(a.text, analysis)}</p>` +
+                        (a.witness
+                            ? `<div>${link(a.witness.from)} — <code>${escapeHtml(a.witness.edge)}</code> → ${link(a.witness.to)}</div>`
+                            : '') +
+                        a.sources
+                            .map((s) => `<details class="origin-source" open>${(0, source_navigation_1.sourceSummary)((0, source_navigation_1.sourceAt)(files.target(s.file, s.sha256, s.displayFile), s.line, s.column), `<code>${escapeHtml(sourceFileLabel(s.displayFile || s.file, s.line))}:${escapeHtml(s.line)}:${escapeHtml(s.column)}</code> · ${highlightParts(s.file, [s.quote])[0]}`)}<pre>${rows(s)}</pre>` +
+                            (s.generated
+                                ? `<div>${localized({ zh: '发布 JS', en: 'Published JS' })}: ${(0, source_navigation_1.sourceAnchor)(s.generated.file && (0, source_navigation_1.sourceAt)(files.target(s.generated.file, s.generated.sha256), s.generated.line, s.generated.column), `<code>${escapeHtml(s.generated.script)}:${escapeHtml(s.generated.line)}:${escapeHtml(s.generated.column)}</code>`)} · byte ${escapeHtml(s.generated.byteOffset)} · <code>${highlightParts('generated.js', [s.generated.token])[0]}</code></div>`
+                                : '') +
+                            '</details>')
+                            .join(''))
+                        .join('') +
+                    '</div>');
+            })
+                .join('') +
+            '</section>';
+    const stepsHtml = (steps) => `<ol>${steps
+        .map((step) => `<li><p>${residualText(step.text, analysis)}</p>
+      ${link(step.nodes[0])} → ${link(step.nodes[step.nodes.length - 1])}
+      <details><summary>${localized({ zh: '原始引用边', en: 'Heap edges' })}</summary>${step.edges.map((e, i) => `<div>${link(step.nodes[i])} — <code>${escapeHtml(e)}</code> → ${link(step.nodes[i + 1])}</div>`).join('')}</details>
+      ${step.sources
+        .map((s) => `<details class="proof-source" open>${(0, source_navigation_1.sourceSummary)((0, source_navigation_1.sourceAt)(files.target(s.file, s.sha256, s.displayFile), s.line, undefined), `<code title="SHA-256: ${escapeHtml(s.sha256)}">${escapeHtml(sourceFileLabel(s.displayFile || s.file, s.line))}:${escapeHtml(s.line)}</code>${s.releaseCorrelated ? ` · ${localized({ zh: '版本关联源码', en: 'Release-correlated source' })}` : ''}`)}<pre>${rows(s)}</pre></details>`)
+        .join('')}</li>`)
+        .join('')}</ol>`;
+    const branches = (proof.branches ?? []).map((b) => {
+        const labels = [b.steps[0].nodes[0], ...b.steps.map((s) => s.nodes[s.nodes.length - 1])];
+        return `<details class="retention-branch"><summary>${localized({ zh: '下游分支', en: 'Downstream branch' })}：${labels.map((n) => escapeHtml(nodeLabel(n))).join(' → ')}</summary>${originHtml(b.origins)}${stepsHtml(b.steps)}</details>`;
+    });
+    return ((proof.rootContext
+        ? `<section class="retention-root-context">${retentionSectionHeading(localized({ zh: '入口对象为何仍然存活', en: 'Why the entry stays alive' }))}<p>${localized({ zh: '以下是一条从 GC root 到入口的实测强路径；这条路径上的对象不一定都是必经点。', en: 'One measured strong path from the GC root to the entry. Other paths may also reach it.' })}</p>${stepsHtml(proof.rootContext)}</section>`
+        : '') +
+        originHtml(proof.origins, proof.originGaps) +
+        `<section class="retention-proof">${retentionSectionHeading(localized({ zh: '这条强引用如何保活对象', en: 'How the object stays reachable' }))}
+    · ${snapshotLink(snapshot, result, `slice ${snapshot.sliceId}`)}${stepsHtml(proof.steps)}${branches.join('')}</section>`);
+}
+function findingConclusion(finding, analysis, result) {
+    const anchors = finding.representativeObjects ?? [];
+    if (!anchors.length)
+        return residualText(finding.conclusion, analysis);
+    const copy = analysis.translations?.[finding.conclusion] ?? knownCopy(finding.conclusion);
+    return ['zh', 'en']
+        .map((language) => {
+        const remaining = new Set(anchors);
+        const link = (anchor) => {
+            const snapshot = result.snapshots.find((item) => item.snapshotId === anchor.snapshotId);
+            const label = escapeHtml((0, retention_coverage_1.objectIdLabel)(anchor.label, anchor.nodeId));
+            return snapshot ? snapshotLink(snapshot, result, label, anchor) : label;
+        };
+        let value = copy[language];
+        let html = '';
+        // Insert each explicit label once, escaping the untouched prose separately.
+        while (value) {
+            const next = [...remaining]
+                .flatMap((anchor) => {
+                const hit = (0, retention_coverage_1.objectMention)(value, anchor.label, anchor.nodeId);
+                return hit ? [{ anchor, ...hit }] : [];
+            })
+                .sort((a, b) => a.index - b.index || b.length - a.length)[0];
+            if (!next)
+                break;
+            html += escapeHtml(value.slice(0, next.index)) + link(next.anchor);
+            value = value.slice(next.index + next.length);
+            remaining.delete(next.anchor);
+        }
+        html += escapeHtml(value);
+        if (remaining.size) {
+            html += `<br>${language === 'zh' ? '代表性对象' : 'Representative objects'}: ${[...remaining].map(link).join(' · ')}`;
+        }
+        return `<span class="finding-copy" lang="${language}">${html}</span>`;
+    })
+        .join('');
+}
+function snapshotLinks(ids, result) {
+    if (!result.artifacts || !ids?.length)
+        return '';
+    const snapshots = ids.flatMap((id) => result.snapshots.filter((snapshot) => snapshot.snapshotId === id));
+    return snapshots
+        .map((snapshot, index) => snapshotLink(snapshot, result, localized({
+        zh: snapshots.length === 1 ? '查看证据快照' : `证据快照 ${index + 1}`,
+        en: snapshots.length === 1 ? 'View evidence snapshot' : `Evidence snapshot ${index + 1}`,
+    })))
+        .join(' · ');
+}
+// User-specified source badges; these do not limit generic holder attribution.
+const NON_LEAK_SOURCES = new Set(['moduleCacheMonitor', '_$factoryCache', '_$loadScriptCache', '__Engine']);
+function sourceStatus(owners) {
+    const labels = owners.flatMap((owner) => owner.labels ?? [owner.label]);
+    return !labels.length ? 'unresolved' : labels.every((label) => NON_LEAK_SOURCES.has(label)) ? 'non-leak' : 'leak';
+}
+function sourceBadge(owners) {
+    const status = sourceStatus(owners);
+    if (status === 'unresolved') {
+        return `<span class="badge confidence low" data-source-status="unresolved">${localized({ zh: '待核实', en: 'Needs verification' })}</span>`;
+    }
+    const nonLeak = status === 'non-leak';
+    return `<span class="badge ${nonLeak ? 'non-leak' : 'leak'}" data-source-status="${nonLeak ? 'non-leak' : 'leak'}">${localized(nonLeak ? { zh: '非泄漏', en: 'Non-leak' } : { zh: '泄漏', en: 'Leak' })}</span>`;
+}
+function allocationBreakdown(finding, result) {
+    const data = finding.allocationBreakdown;
+    if (!data)
+        return '';
+    const snapshot = result.snapshots.find((s) => s.snapshotId === data.snapshotId);
+    const link = (label, node) => snapshot ? snapshotLink(snapshot, result, escapeHtml(label), node) : escapeHtml(label);
+    const allocationPreview = (sample) => {
+        if (!sample.stringPreview)
+            return '';
+        const preview = sample.stringPreview;
+        const value = `"${preview.text}${preview.truncated ? '...' : ''}"`;
+        return `<div class="allocation-string">${escapeHtml(value)}</div>`;
+    };
+    return `<div class="cache-breakdown">${retentionSectionHeading(localized({ zh: '残留来源分解', en: 'Residual retention breakdown' }))}
+    <div class="residual-table-wrap"><table><thead><tr>${[
+        { zh: '来源（共同持有已去重）', en: 'Owners (shared allocations counted once)' },
+        { zh: '浅层大小 / 对象数', en: 'Shallow size / count' },
+        { zh: '分配与持有路径', en: 'Allocations and retention paths' },
+        { zh: '其它持有证据', en: 'Additional retention evidence' },
+    ]
+        .map((copy) => `<th>${localized(copy)}</th>`)
+        .join('')}</tr></thead><tbody>${[...data.rows]
+        .sort((a, b) => b.bytes - a.bytes)
+        .map((row) => `<tr data-allocation-bytes="${row.bytes}">
+      <td>${row.owners.map((owner) => link(owner.label, owner)).join(' + ') || localized({ zh: '未归属到所选持有者', en: 'Not attributed to selected holders' })} ${sourceBadge(row.owners)}</td>
+      <td>${row.bytes} B / ${row.count}</td>
+      <td>${row.samples
+        .map((sample) => `<div class="allocation-item"><div class="allocation-summary">${link(`${sample.type} @${sample.nodeId}`, sample)} · ${sample.bytes} B</div>
+        ${allocationPreview(sample)}
+        ${sample.paths.map((route) => `<div class="cache-path">${escapeHtml(route)}</div>`).join('')}</div>`)
+        .join('')}
+        ${row.count > row.samples.length ? localized({ zh: `展示 ${row.samples.length} 个代表对象，统计包含全部 ${row.count} 个`, en: `${row.samples.length} examples shown; all ${row.count} allocations counted` }) : ''}</td>
+      <td>${[
+        ...(row.owners.length > 1
+            ? [{ zh: '多个持有者共同持有，已去重', en: 'Shared by multiple holders; counted once' }]
+            : []),
+        ...(row.gcAtom ? [{ zh: 'GC atom_array 共同持有', en: 'Also held by GC atom_array' }] : []),
+        ...(row.otherRoot ? [{ zh: '另有其它强根路径', en: 'Additional strong root path' }] : []),
+        ...(!row.owners.length && !row.otherRoot && !row.gcAtom
+            ? [{ zh: '未发现已知强根，native 保活待核实', en: 'No known strong root; native retention unresolved' }]
+            : []),
+    ]
+        .map(localized)
+        .join('<br>') || '—'}</td></tr>`)
+        .join('')}</tbody>
+      <tfoot><tr><th>${localized({ zh: '合计', en: 'Total' })}</th><th>${data.bytes} B / ${data.nodeIds.length}</th><td colspan="2"></td></tr></tfoot></table></div>
+    <p class="hint">${localized({ zh: '每个分配的 self_size 只计一次。标签按来源名称规则判定，多个持有者需全部命中非泄漏名单才标为非泄漏。归属大小不等于断开引用后的可回收量。', en: 'Count each allocation self_size once. Source-name rules determine badges; all holders must be on the non-leak list for a Non-leak badge. Attributed bytes are not the amount reclaimable after removing references.' })}</p></div>`;
+}
+function solePageTeardownNote(analysis, result) {
+    if (analysis.snapshotIds.length)
+        return '';
+    const page = result.pages.find((p) => p.instanceId === analysis.instanceId && p.btsVmId === analysis.vmId);
+    const vm = result.vms.find((v) => v.id === analysis.vmId);
+    if (!page?.destroyed ||
+        !vm?.solePageTeardown ||
+        !vm.destroyed ||
+        vm.instanceIds.length !== 1 ||
+        vm.instanceIds[0] !== page.instanceId)
+        return '';
+    const name = `${vm.name}(${vm.generation})`;
+    return `<p class="vm-teardown-note">${localized({
+        zh: `在本次 Trace 中，BTS VM ${name} 仅供 instance ${page.instanceId} 使用，并在该页面退出时销毁，因此没有生成 bts_residual 快照。该 VM 的 JS 堆已整体释放，无页面对象残留或泄漏。`,
+        en: `In this trace, only instance ${page.instanceId} used BTS VM ${name}. The VM was destroyed during page teardown, so no bts_residual snapshot was produced. Its entire JS heap was released; no page objects remain or leak in that heap.`,
+    })}</p>`;
+}
+function renderResidualAnalysis(analysis, result, files) {
+    const snapshots = analysis.snapshotIds.map((id) => result.snapshots.find((item) => item.snapshotId === id));
+    return `<article class="analysis-item residual-card" id="${escapeHtml(analysis.reportAnchor)}" data-status="${analysis.status}">
+    <h4>${localized({ zh: 'BTS 页面退出残留', en: 'BTS post-exit residual' })}</h4>
+    <p>slot_${analysis.slotId} · ${escapeHtml(formatBytes(analysis.residualBytes))} · ${residualStatus(analysis)}</p>
+    ${solePageTeardownNote(analysis, result)}
+    <p>${escapeHtml(analysis.vmId)} · ${localized({ zh: '末次有效残留', en: 'Latest valid residual' })}: <strong>${escapeHtml(formatBytes(analysis.residualBytes))}</strong>
+    · ${localized({ zh: '末端完整覆盖', en: 'Complete sequence tail' })}: ${yesNo(analysis.tailComplete)}</p>
+    <p>${localized({ zh: '引擎模式', en: 'Engine mode' })}: ${escapeHtml(analysis.analyzerContext?.engineMode.toUpperCase() ?? '-')}
+      · ${localized({ zh: '同一已销毁页面的连续观察', en: 'Consecutive observations of one destroyed page' })}
+      · ${localized({ zh: '已知非泄漏残留', en: 'Known non-leak residual' })}: <strong>${escapeHtml(formatBytes(analysis.knownNonLeakBytes))}</strong></p>
+    <p>${localized({ zh: '可量化泄漏量', en: 'Quantified leak size' })}: ${escapeHtml(formatBytes(analysis.leakBytes))}
+      ${analysis.leakSizeBasis ? residualText(analysis.leakSizeBasis, analysis) : ''}</p>
+    <div class="residual-table-wrap"><table><thead><tr>
+      <th>#</th><th>Snapshot ID</th><th>${localized({ zh: '时间 / 退出后 / 距 Trace 末尾', en: 'Time / since exit / until trace end' })}</th>
+      <th>${localized({ zh: '后续加载数 / 原因', en: 'Later page loads / reason' })}</th>
+      <th>${localized({ zh: '触发时 / 采集后残留', en: 'Trigger / captured residual' })}</th><th>${localized({ zh: '完整性', en: 'Integrity' })}</th>
+    </tr></thead><tbody>${snapshots
+        .map((snapshot, index) => `<tr>
+      <td>${index + 1}</td><td class="mono">${snapshotLink(snapshot, result)}${snapshot.sha256 ? `<details><summary>SHA-256</summary>${escapeHtml(snapshot.sha256)}</details>` : ''}</td>
+      <td>${formatTimestamp(snapshot.captureTsMs, result.trace.startTsMs)} /
+        ${analysis.destroyTsMs === undefined ? '-' : `${((snapshot.captureTsMs - analysis.destroyTsMs) / 1000).toFixed(3)}s`} /
+        ${((result.trace.endTsMs - snapshot.captureTsMs) / 1000).toFixed(3)}s</td>
+      <td>${snapshot.postExitPageCount ?? '-'} / ${captureReason(snapshot.captureReason)}</td>
+      <td>${formatBytes(snapshot.triggerRetainedBytes)} / ${formatBytes(snapshot.retainedBytes)}</td>
+      <td>${snapshotIntegrity(snapshot)} ${localized(knownCopy(snapshot.identityError ?? snapshot.extractionError ?? ''))}</td>
+    </tr>`)
+        .join('')}</tbody></table></div>
+    ${analysis.findings
+        .map((finding) => {
+        const sourceLeak = finding.allocationBreakdown?.rows.some((row) => sourceStatus(row.owners) === 'leak') ?? false;
+        const cuts = finding.retentionPath?.representativeCuts;
+        const cutSnapshot = cuts &&
+            result.snapshots.find((s) => s.snapshotId === finding.retentionPath.snapshotId && s.sha256 === cuts.snapshot_sha256);
+        const cutHtml = cutSnapshot && cuts
+            ? (0, representative_cuts_1.cutSection)(cuts, snapshotLink(cutSnapshot, result, `slice ${cutSnapshot.sliceId}`), (id) => {
+                const a = finding.representativeObjects.find((n) => n.snapshotId === cutSnapshot.snapshotId && n.nodeId === id);
+                return snapshotLink(cutSnapshot, result, escapeHtml((0, retention_coverage_1.objectIdLabel)(a.label, id)), a);
+            }, localized, {
+                sectionId: `${analysis.reportAnchor}-representative-cuts-${finding.id}`,
+                heading: retentionSectionHeading,
+                sites: [finding.retentionPath, ...(finding.retentionPath.branches ?? [])].flatMap((section) => (section.origins ?? []).flatMap((origin) => {
+                    const w = origin.witness;
+                    if (origin.role !== 'site' || !w || !origin.sources.length)
+                        return [];
+                    // Match the witnessed edge to the end of its semantic step;
+                    // the storage node can be internal to the displayed holder.
+                    const step = section.steps.find((s) => s.nodes.at(-1)?.nodeId === w.to.nodeId &&
+                        s.nodes.at(-2)?.nodeId === w.from.nodeId &&
+                        s.edges.at(-1) === w.edge);
+                    return step
+                        ? [
+                            {
+                                from: step.nodes[0].nodeId,
+                                to: w.to.nodeId,
+                                detail: residualText(origin.text, analysis),
+                            },
+                        ]
+                        : [];
+                })),
+            })
+            : '';
+        return `<article class="analysis-item ${finding.disposition === 'confirmed' ? 'issue-row' : ''}">
+      <h4>${findingTitle(finding, analysis, sourceLeak)} · ${findingDisposition(finding.disposition, sourceLeak)} ${confidenceBadge(finding.confidence)}</h4>
+      <p>${findingConclusion(finding, analysis, result)}</p>
+      ${retentionPathHtml(finding, analysis, result, files)}
+      ${allocationBreakdown(finding, result)}
+      <p>${snapshotLinks(finding.snapshotIds, result)}</p>
+      ${finding.disposition === 'known-non-leak' ? `<p>${localized({ zh: '可忽略残留', en: 'Ignorable residual' })}: ${escapeHtml(formatBytes(finding.exclusion?.bytes))}</p>` : ''}
+      ${finding.limitations.map((item) => `<p>${residualText(item, analysis)}</p>`).join('')}
+      ${finding.exclusion ? `<p>${escapeHtml(`${finding.exclusion.ruleId}@${finding.exclusion.version}`)}${finding.exclusion.reason !== finding.conclusion ? `: ${residualText(finding.exclusion.reason, analysis)}` : ''}</p>` : ''}
+      <p class="mono">${escapeHtml(finding.evidence_refs.join(', '))}</p>
+      ${cutHtml}
+    </article>`;
+    })
+        .join('')}
+    ${analysis.gaps.map((gap) => `<p class="notice warning">${residualText(gap, analysis)}</p>`).join('')}
+    ${analysis.reportPath || analysis.reportHtml
+        ? `<details class="residual-child"><summary>${localized({ zh: '打开页面独立分析报告', en: 'Open page analysis report' })}</summary>
+      ${analysis.reportPath
+            ? `<a href="${escapeHtml(analysis.reportPath)}" download="instance-${analysis.instanceId}-residual.html">${localized({ zh: '保存独立 HTML', en: 'Save standalone HTML' })}</a>`
+            : `<button type="button" class="download-residual" data-instance="${analysis.instanceId}">${localized({ zh: '保存独立 HTML', en: 'Save standalone HTML' })}</button>`}
+      <iframe name="lynx-residual-source-links" title="instance ${analysis.instanceId} residual analysis" loading="lazy" sandbox="allow-scripts" ${analysis.reportPath ? `src="${escapeHtml(analysis.reportPath)}"` : `srcdoc="${escapeHtml(analysis.reportHtml)}"`}></iframe>
+    </details>`
+        : `<p>${localized({ zh: '对象分析尚未完成，当前状态不能解释为无泄漏。', en: 'Object analysis is incomplete; this does not establish absence of leaks.' })}</p>`}
+    </article>`;
+}
 function pageAnchorId(instanceId) {
     return `page-instance-${instanceId}`;
 }
@@ -3416,12 +7557,12 @@ function confidenceBadge(confidence) {
     return `<span class="badge confidence ${confidence}">${localized(confidenceCopy(confidence))}</span>`;
 }
 function issueTitleCopy(issue) {
+    if (issue.titleText)
+        return issue.titleText;
     const titles = {
         high_page_memory: 'High-memory page',
         mts_pool_growth: 'Excessive MTS VM pool growth',
-        shared_bts_possible_leak: 'Possible shared BTS VM memory leak',
-        shared_bts_first_load_leak: 'Shared BTS first-load leak',
-        shared_bts_continuous_leak: 'Continuous shared BTS leak',
+        bts_residual_confirmed: 'BTS page leak',
         shared_bts_vm_not_destroyed: 'BTS VM not destroyed',
         shared_bts_accumulate_rising: 'BTS VM Accumulate memory is rising',
     };
@@ -3435,6 +7576,8 @@ function formatByteCountsInMessage(message) {
     return formattedLists.replace(/(-?\d+)\s+bytes/g, (_match, value) => formatBytes(Number(value)));
 }
 function issueMessageCopy(issue) {
+    if (issue.messageText)
+        return issue.messageText;
     const value = formatBytes(issue.valueBytes);
     let en;
     switch (issue.code) {
@@ -3442,22 +7585,16 @@ function issueMessageCopy(issue) {
             en = `The page-loading PSS peak increased by ${value}, exceeding 150 MiB.`;
             break;
         case 'mts_pool_growth':
-            en = `MTS VM Pool RSS increased by ${value} during the page lifetime, exceeding 3 MiB.`;
+            en = `MTS VM Pool RSS increased by ${value} during the page lifetime, exceeding 3 MiB. Attribution: ${issue.poolUrls?.join(', ') || 'Unknown URL'}.`;
             break;
-        case 'shared_bts_possible_leak':
-            en = `Shared BTS Accumulate increased by ${value} after the page exited and GC completed.`;
-            break;
-        case 'shared_bts_first_load_leak':
-            en = `The first load increased shared BTS Accumulate by ${value}, at least 10 times every later run.`;
-            break;
-        case 'shared_bts_continuous_leak':
-            en = 'Every repeated page load increased shared BTS Accumulate beyond the leak threshold.';
+        case 'bts_residual_confirmed':
+            en = issue.message;
             break;
         case 'shared_bts_vm_not_destroyed':
             en = `The BTS VM was created after trace start but was not destroyed before trace end. Its final RSS was ${value}.`;
             break;
         case 'shared_bts_accumulate_rising':
-            en = `The BTS VM Accumulate values after GC show a rising trend, with the stable level increasing by ${value}.`;
+            en = `The BTS VM Accumulate values after VM_GC show a rising trend, with the stable level increasing by ${value}.`;
             break;
         default:
             en = formatByteCountsInMessage(issue.message);
@@ -3466,7 +7603,16 @@ function issueMessageCopy(issue) {
 }
 function knownCopy(text) {
     const translations = {
-        '当前 Trace 未开启 memory_trace_force_gc，页面退出后的回落分析仅为低置信度参考。': 'memory_trace_force_gc is disabled. Post-exit memory rollback is low-confidence evidence only.',
+        '快照不能唯一绑定 VM generation。': 'The snapshot cannot be uniquely assigned to a VM generation.',
+        'instance_id 与范围 ID 冲突。': 'The instance_id conflicts with the snapshot scope ID.',
+        'slot 与范围 ID 冲突。': 'The slot conflicts with the snapshot scope ID.',
+        '页面专用 slot 归属不明确。': 'The dedicated page slot cannot be uniquely attributed.',
+        'residual 采集早于 BTS 页面销毁。': 'The residual was captured before BTS page destruction.',
+        'residual 缺少有效的 retained_bytes。': 'The residual record has no valid retained_bytes value.',
+        '没有该销毁页面的 residual 快照，无法分析对象残留。': 'No residual snapshot is available for this destroyed page; object retention cannot be analyzed.',
+        '非页面专用 slot，无法归因到单页。': 'This slot is not page-exclusive and cannot be attributed to one page.',
+        '序列末端未完整覆盖，展示的是末次有效观察。': 'The sequence tail is incomplete; the latest valid observation is shown.',
+        '快照 include_internal_allocations 不一致，统计不可直接比较。': 'Snapshot include_internal_allocations settings differ; statistics are not directly comparable.',
         'Trace 中没有找到与用户指定 URL 或 instance_id 匹配的页面。': 'No page matches the requested URL or instance_id.',
         '目标页面与其它页面创建过程重叠，部分单页面结论置信度较低。': 'The target page overlaps other page creation, reducing confidence in some page-level conclusions.',
         'Trace 中还加载了至少两个无关页面，建议减少无关 Lynx 页面或使用回放重新录制。': 'At least two unrelated pages were loaded. Reduce unrelated Lynx pages or record the replay again.',
@@ -3480,6 +7626,8 @@ function knownCopy(text) {
         '页面不是独立页面，未绘制高置信度内存增量图。': 'The page is not isolated, so no high-confidence memory delta chart was drawn.',
         '页面不是独立页面或 BTS 不支持内存上报，未绘制高置信度内存增量图。': 'The page is not isolated or its BTS does not report memory, so no high-confidence delta chart was drawn.',
         '该页面未使用共享 BTS 虚拟机。': 'This page does not use a shared BTS VM.',
+        '页面在 BTS 线程销毁后，该虚拟机未发生 VM_GC，无法确认 slot 残留。': 'The BTS VM did not run VM_GC after the page was destroyed on the BTS thread, so slot residual memory cannot be confirmed.',
+        'VM_GC 后没有包含页面 slot 的 BTS 内存样本，无法计算残留量。': 'No BTS memory sample containing the page slot was recorded after VM_GC, so residual memory cannot be calculated.',
         '指定的滚动时间范围与页面生命期没有交集。': 'The requested scrolling range does not overlap the page lifetime.',
         '指定时间范围内没有足够的 PSS 数据。': 'The requested range does not contain enough PSS data.',
         '页面退出后 PSS 低于页面创建前水位，存在其它内存下降因素。': 'Post-exit PSS fell below the pre-load level, indicating other memory reductions.',
@@ -3490,10 +7638,16 @@ function knownCopy(text) {
         '样本少于 3 个，无法可靠判断趋势。': 'Fewer than 3 samples are available; the trend is inconclusive.',
         '平滑后的基线持续上移，稳健斜率为正，且首尾差异超过噪声阈值。': 'The smoothed baseline rises persistently, the robust slope is positive, and the endpoint delta exceeds noise.',
         '未同时满足基线持续上移、正斜率和显著首尾差异。': 'The series does not simultaneously show a rising baseline, positive slope, and significant endpoint delta.',
-        'GC 后内存水位整体上移，稳健斜率为正，且首尾差异超过噪声阈值。': 'Post-GC memory levels rise overall, the robust slope is positive, and the endpoint delta exceeds noise.',
-        '未同时满足 GC 后内存水位整体上移、正斜率和显著首尾差异。': 'The post-GC series does not simultaneously show an overall level rise, positive slope, and significant endpoint delta.',
+        'VM_GC 后内存水位整体上移，稳健斜率为正，且首尾差异超过噪声阈值。': 'Post-VM_GC memory levels rise overall, the robust slope is positive, and the endpoint delta exceeds noise.',
+        '未同时满足 VM_GC 后内存水位整体上移、正斜率和显著首尾差异。': 'The post-VM_GC series does not simultaneously show an overall level rise, positive slope, and significant endpoint delta.',
     };
-    return { zh: text, en: translations[text] ?? text };
+    let en = translations[text] ?? text;
+    // Identity errors may combine multiple independently diagnosed conflicts.
+    if (en === text) {
+        for (const [source, translation] of Object.entries(translations))
+            en = en.replaceAll(source, translation);
+    }
+    return { zh: text, en };
 }
 function classificationCopy(classification) {
     const labels = {
@@ -3525,14 +7679,167 @@ function renderIssue(issue, result) {
     return `<article class="issue" data-bts-vm-names="${escapeHtml(JSON.stringify(sharedBtsNames))}">
     <div class="issue-title">${localized(issueTitleCopy(issue))} ${confidenceBadge(issue.confidence)}</div>
     <p>${localized(issueMessageCopy(issue))}</p>
-    <div class="issue-meta">${localized({ zh: '页面', en: 'Pages' })}: ${escapeHtml(issue.instanceIds.join(', ') || '-')}
+    <div class="issue-meta">${localized({ zh: '页面', en: 'Pages' })}: ${renderPageInstanceLinks(issue.instanceIds)}
       ${issue.vmId ? ` · VM: ${escapeHtml(issue.vmId)}` : ''}
+      ${issue.slotId !== undefined ? ` · slot_${escapeHtml(issue.slotId)}` : ''}
+      ${issue.poolUrls?.length
+        ? ` · ${localized({ zh: 'Pool 归属', en: 'Pool attribution' })}: ${escapeHtml(issue.poolUrls.join(', '))}`
+        : ''}
       ${issue.valueBytes !== undefined ? ` · ${localized({ zh: '数值', en: 'Value' })}: ${escapeHtml(`${issue.valueBytes} bytes`)}` : ''}
+      ${issue.code === 'bts_residual_confirmed' ? `<a class="residual-link" href="#residual-instance-${issue.instanceIds[0]}">${localized({ zh: '查看泄漏分析报告', en: 'View leak analysis report' })}</a>` : ''}
+      ${snapshotLinks(issue.snapshotIds, result)}
+      ${result.artifacts && !issue.snapshotIds?.length ? localized({ zh: '此 issue 未记录可定位的对象证据快照。', en: 'No locatable object evidence snapshot was recorded for this issue.' }) : ''}
     </div>
   </article>`;
 }
 function renderKeyValueRows(rows) {
     return rows.map((row) => `<tr><th>${localized(row.label)}</th><td>${row.value}</td></tr>`).join('');
+}
+function renderPageMetadataValue(value) {
+    if (value === null)
+        return `<span class="badge metadata-conflict">${localized({ zh: '有冲突', en: 'Conflicting values' })}</span>`;
+    if (!value)
+        return `<span class="badge metadata-missing">${localized({ zh: '缺失', en: 'Missing' })}</span>`;
+    return `<code class="page-metadata-value">${escapeHtml(value)}</code>`;
+}
+const GECKO_RESULT_LABEL = { zh: 'Gecko 产物获取结果', en: 'Gecko artifact retrieval' };
+const GECKO_UNRECORDED = { zh: '未记录获取结果', en: 'No retrieval result recorded' };
+function renderGeckoMapFailure({ jsPath, gecko, scm }) {
+    const geckoStatus = new Map([
+        ['missing_release', { zh: '未提取到 release ID', en: 'No release ID extracted' }],
+        ['not_found', { zh: 'Slardar 未找到对应 SourceMap', en: 'SourceMap not found in Slardar' }],
+        ['download_failed', { zh: 'SourceMap 下载失败', en: 'SourceMap download failed' }],
+        ['validation_failed', { zh: 'SourceMap 校验失败', en: 'SourceMap validation failed' }],
+    ]).get(gecko.status);
+    const scmStages = {
+        provenance: { zh: '确认构建版本', en: 'Identify build version' },
+        download: { zh: '下载归档', en: 'Download archive' },
+        archive: { zh: '读取归档', en: 'Read archive' },
+        match: { zh: '匹配归档里的 JS 和 map', en: 'Match the JS and map in the archive' },
+        validation: { zh: '校验 SourceMap', en: 'Validate SourceMap' },
+    };
+    const build = [scm.repo, scm.version].filter(Boolean).join('@');
+    return `<li class="gecko-map-failure"><span class="badge gecko-failed">${localized({ zh: 'SourceMap 未获取', en: 'SourceMap unavailable' })}</span>
+    <code class="page-metadata-value">${escapeHtml(jsPath)}</code>
+    <div>Gecko/Slardar: <code>${escapeHtml(gecko.status)}</code>${gecko.releaseId ? ` (release ${escapeHtml(gecko.releaseId)})` : ''}${geckoStatus ? ` · ${localized(geckoStatus)}` : ''}${gecko.message ? ` · ${escapeHtml(gecko.message)}` : ''}</div>
+    <div>SCM${build ? ` <code>${escapeHtml(build)}</code>` : ''} · ${localized(scmStages[scm.stage])}: ${escapeHtml(scm.message)}</div>
+  </li>`;
+}
+function renderGeckoResults(pages, resources = [], downloads = {}) {
+    const byScope = new Map();
+    for (const release of resources) {
+        if (!('instances' in release) || !release.instances?.length)
+            continue;
+        const identity = `<code class="page-metadata-value">${escapeHtml(`${release.gecko_channel}/${release.gecko_bundle}@${release.res_version}`)}</code>`;
+        let detail;
+        if (release.state === 'failed') {
+            const { stage, message, attemptedRegions } = release.error;
+            const regions = attemptedRegions?.map((region) => region.toUpperCase()).join(' / ');
+            detail = `<span class="badge gecko-failed">${localized({ zh: '获取失败，已跳过', en: 'Retrieval failed; skipped' })}</span> ${identity}
+        <div class="gecko-error">${escapeHtml(stage)}${regions ? ` (${escapeHtml(regions)})` : ''}: ${escapeHtml(message)}</div>`;
+        }
+        else {
+            const labels = {
+                template: { zh: '模板', en: 'Template' },
+                javascript: { zh: '解码 JS', en: 'Decoded JS' },
+                sourcemap: { zh: 'SourceMap', en: 'SourceMap' },
+            };
+            const status = release.state === 'partial'
+                ? `<span class="badge gecko-partial">${localized({ zh: '部分获取成功', en: 'Partially retrieved' })}</span>`
+                : `<span class="badge observation">${localized({ zh: '获取成功', en: 'Retrieved' })}</span>`;
+            detail = `${status} ${identity}
+        <ul class="gecko-artifacts">${release.artifacts
+                .map((artifact) => {
+                const file = (0, source_preparation_1.geckoDownloadFile)(artifact);
+                const download = file && downloads[file] === file
+                    ? `<a href="${escapeHtml(file.split('/').map(encodeURIComponent).join('/'))}" download="${escapeHtml(path.posix.basename(file, '.bin'))}">${localized({ zh: '下载', en: 'Download' })}</a>`
+                    : localized({ zh: '报告未包含下载文件', en: 'Download not included in the report' });
+                return `<li>${localized(labels[artifact.kind])}: <code class="page-metadata-value">${escapeHtml(artifact.path)}</code> <span class="gecko-size">(${escapeHtml(formatBytes(artifact.sizeBytes))})</span> · ${download}</li>`;
+            })
+                .join('')}</ul>${release.state === 'partial'
+                ? `<ul class="gecko-map-failures">${release.sourceMapFailures.map(renderGeckoMapFailure).join('')}</ul>`
+                : ''}`;
+        }
+        const html = `<div class="gecko-result">${detail}</div>`;
+        const key = (0, page_metadata_1.geckoTupleKey)(release);
+        for (const { instanceId, processUpid } of release.instances) {
+            const scope = `${processUpid ?? ''}:${instanceId}`;
+            const existing = byScope.get(scope);
+            if (existing)
+                existing.set(key, html);
+            else
+                byScope.set(scope, new Map([[key, html]]));
+        }
+    }
+    return new Map(pages.map((page) => {
+        const upid = page.processUpid ?? page.resourceProcessUpid;
+        const results = new Map(byScope.get(`:${page.instanceId}`));
+        if (upid !== undefined) {
+            for (const [key, html] of byScope.get(`${upid}:${page.instanceId}`) ?? [])
+                results.set(key, html);
+        }
+        return [page, results];
+    }));
+}
+function renderPageGeckoResult(results) {
+    return [...(results?.values() ?? [])].join('') || localized(GECKO_UNRECORDED);
+}
+function renderPageResourceMetadata(pages, gecko) {
+    const groups = new Map();
+    const rows = [];
+    for (const page of pages) {
+        if (page.instanceId === -1)
+            continue;
+        const { gecko_channel, gecko_bundle, res_version } = page.metadata ?? {};
+        const key = gecko_channel && gecko_bundle && res_version
+            ? (0, page_metadata_1.geckoTupleKey)({ gecko_channel, gecko_bundle, res_version })
+            : undefined;
+        const existing = key === undefined ? undefined : groups.get(key);
+        if (existing) {
+            existing.push(page);
+        }
+        else {
+            const group = [page];
+            if (key !== undefined)
+                groups.set(key, group);
+            rows.push({ key, pages: group });
+        }
+    }
+    const title = `<h3 id="page-resource-metadata">${localized(SNAPSHOT_SUBSECTIONS['page-resource-metadata'])}</h3>`;
+    if (!rows.length)
+        return `${title}<p class="empty">${localized({
+            zh: '没有找到 Lynx 页面实例。',
+            en: 'No Lynx page instance was found.',
+        })}</p>`;
+    return `${title}<div class="report-table-wrap"><table class="page-resource-table">
+    <thead><tr><th scope="col">instance_id</th>${page_metadata_1.PAGE_METADATA_FIELDS.map((field) => `<th scope="col">${field}</th>`).join('')}<th scope="col">${localized(GECKO_RESULT_LABEL)}</th></tr></thead>
+    <tbody>${rows
+        .map(({ key, pages: group }) => {
+        const first = group[0];
+        const instanceIds = [...new Set(group.map((page) => page.instanceId))].join(', ');
+        const pageIds = new Map();
+        for (const page of group) {
+            const pageId = page.metadata?.page_id;
+            const instances = pageIds.get(pageId);
+            if (instances)
+                instances.add(page.instanceId);
+            else
+                pageIds.set(pageId, new Set([page.instanceId]));
+        }
+        const pageIdValues = [...pageIds]
+            .map(([pageId, instances]) => renderPageMetadataValue(pageId) +
+            (pageIds.size > 1 ? ` <small>(instance_id: ${escapeHtml([...instances].join(', '))})</small>` : ''))
+            .join('<br>');
+        // Only use a result associated with a page in the group and with the displayed tuple.
+        const status = key === undefined
+            ? renderPageGeckoResult(gecko.get(first))
+            : (group.map((page) => gecko.get(page)?.get(key)).find(Boolean) ?? localized(GECKO_UNRECORDED));
+        return `<tr><th scope="row">${escapeHtml(instanceIds)}</th><td>${pageIdValues}</td>${page_metadata_1.PAGE_METADATA_FIELDS.slice(1)
+            .map((field) => `<td>${renderPageMetadataValue(first.metadata?.[field])}</td>`)
+            .join('')}<td>${status}</td></tr>`;
+    })
+        .join('')}</tbody>
+  </table></div>`;
 }
 function renderReportFilter(result) {
     const vmNames = [
@@ -3553,8 +7860,8 @@ function renderReportFilter(result) {
     return `<section class="report-filter">
     <h2>${localized({ zh: '过滤报告内容', en: 'Filter report content' })}</h2>
     <p>${localized({
-        zh: '按共享 Context 的 BTS 虚拟机名称过滤页面、进一步分析和结论。',
-        en: 'Filter pages, further analysis, and conclusions by shared-context BTS VM name.',
+        zh: '按共享 Context 的 BTS 虚拟机名称过滤页面、VM 分析、退出残留和结论。全选时也显示未关联共享 BTS VM 的页面。',
+        en: 'Filter pages, VM analyses, post-exit residuals, and conclusions by shared-context BTS VM name. With all names selected, pages without a shared BTS VM are also visible.',
     })}</p>
     <div class="report-filter-options">
       ${vmNames
@@ -3577,10 +7884,20 @@ function seriesNameCopy(name) {
         'BTS RSS': 'BTS RSS',
         'BTS Accumulate': 'BTS Accumulate',
         'BTS Accumulate after GC': 'GC 后 BTS Accumulate',
+        'BTS Accumulate after VM_GC': 'VM_GC 后 BTS Accumulate',
     };
     return { zh: translations[name] ?? name, en: name };
 }
 function chartTitleCopy(chart) {
+    const graphics = {
+        'Graphic Component Memory Usage': 'Graphic组件内存占用',
+        'Canvas Graphics Resource Counts': 'Canvas组件图形资源计数',
+        'Krypton Resource Memory': 'Krypton资源内存',
+        'Graphic Resource Memory': 'Graphic资源内存',
+        'Krypton Graphics Resource Counts': 'Krypton图形资源计数',
+    };
+    if (graphics[chart.title])
+        return { zh: graphics[chart.title], en: chart.title };
     const deltaMatch = /^Page (\d+) Memory Delta$/.exec(chart.title);
     if (deltaMatch?.[1]) {
         return { zh: `页面 ${deltaMatch[1]} 内存增量`, en: chart.title };
@@ -3597,26 +7914,46 @@ function chartTitleCopy(chart) {
     if (componentMatch?.[1]) {
         return { zh: `页面 ${componentMatch[1]} 组件数量`, en: chart.title };
     }
-    const sharedBtsMatch = /^Shared BTS VM Heap Size: (.*) \(generation (\d+)\)$/.exec(chart.title);
+    const sharedBtsMatch = /^Shared BTS VM Slot Memory: (.*) \(generation (\d+)\)$/.exec(chart.title);
     if (sharedBtsMatch?.[1] && sharedBtsMatch[2]) {
         return {
-            zh: `共享的 BTS 虚拟机堆大小曲线：${sharedBtsMatch[1]}（generation ${sharedBtsMatch[2]}）`,
+            zh: `共享的 BTS 虚拟机 Slot 内存：${sharedBtsMatch[1]}（generation ${sharedBtsMatch[2]}）`,
             en: chart.title,
         };
     }
     return { zh: chart.title, en: chart.title };
 }
 function renderChartBody(chart) {
-    return `<div class="chart" data-chart-id="${escapeHtml(chart.id)}">
-      <canvas></canvas>
+    const notes = (chart.graphics?.notes ?? []).map((note) => `<p class="chart-note">${localized(note)}</p>`).join('');
+    if (!chart.series.length)
+        return `${notes}<p class="empty">${localized({
+            zh: '未采集到此类资源的有效明细/轨道，无法绘图。',
+            en: 'No detail/tracks for this resource type were captured; a chart is unavailable.',
+        })}</p>`;
+    return `${notes}<div class="chart" data-chart-id="${escapeHtml(chart.id)}">
+      <canvas role="img" aria-label="${escapeHtml(chartTitleCopy(chart).zh)} / ${escapeHtml(chartTitleCopy(chart).en)}"></canvas>
       <div class="chart-tooltip"></div>
       <div class="chart-legend" role="group"></div>
     </div>`;
 }
 function renderChart(chart) {
+    if (chart.graphics)
+        return `<details class="chart-card" open>
+    <summary>${localized(chartTitleCopy(chart))}</summary>${renderChartBody(chart)}</details>`;
     return `<section class="chart-card">
     <h4>${localized(chartTitleCopy(chart))}</h4>
     ${renderChartBody(chart)}
+  </section>`;
+}
+function globalGraphicGroups(result) {
+    return (result.kryptonAnalyses ?? []).filter((group) => [...group.memoryChart.series, ...group.countChart.series, ...(group.memoryChart.graphics?.comparisons ?? [])].some((series) => series.name.startsWith('Krypton') && series.trackId !== undefined));
+}
+function renderGraphicAnalysis(result) {
+    const groups = globalGraphicGroups(result);
+    if (!groups.length)
+        return '';
+    return `<section id="krypton"><h2>${localized(REPORT_SECTIONS.krypton)}</h2>
+    ${groups.map((group) => `${renderChart(group.memoryChart)}${renderChart(group.countChart)}`).join('')}
   </section>`;
 }
 function renderSharedBtsVmAnalysis(analysis, chart, traceStartTsMs) {
@@ -3626,8 +7963,8 @@ function renderSharedBtsVmAnalysis(analysis, chart, traceStartTsMs) {
                 className: 'analysis-issue',
                 badge: confidenceBadge('high'),
                 summary: localized({
-                    zh: `该 BTS 虚拟机直到 Trace 结束仍未销毁，结束时 RSS 为 ${formatBytes(analysis.endRssBytes)}。`,
-                    en: `The BTS VM was not destroyed before trace end. Its final RSS was ${formatBytes(analysis.endRssBytes)}.`,
+                    zh: `该 BTS 虚拟机直到 Trace 结束仍未销毁，结束时 RSS 为 ${formatBytes(analysis.endRssBytes)}（源样本 ${formatTimestamp(analysis.endRssSampleTsMs, traceStartTsMs)}）。`,
+                    en: `The BTS VM was not destroyed before trace end. Its final RSS was ${formatBytes(analysis.endRssBytes)} (sample ${formatTimestamp(analysis.endRssSampleTsMs, traceStartTsMs)}).`,
                 }),
             }
             : {
@@ -3653,8 +7990,8 @@ function renderSharedBtsVmAnalysis(analysis, chart, traceStartTsMs) {
             className: 'analysis-issue',
             badge: confidenceBadge('medium'),
             summary: localized({
-                zh: '各次 GC 完成后的 Accumulate 内存呈现上涨趋势。',
-                en: 'Accumulate memory after successive GC completions shows a rising trend.',
+                zh: '各次 VM_GC 完成后的 Accumulate 内存呈现上涨趋势。',
+                en: 'Accumulate memory after successive VM_GC events shows a rising trend.',
             }),
         }
         : {
@@ -3662,11 +7999,11 @@ function renderSharedBtsVmAnalysis(analysis, chart, traceStartTsMs) {
             badge: '',
             summary: localized({
                 zh: insufficientSamples
-                    ? '可用的 GC 后内存样本不足，无法可靠判断趋势。'
-                    : '各次 GC 完成后的 Accumulate 内存未呈现显著上涨趋势。',
+                    ? '可用的 VM_GC 后内存样本不足，无法可靠判断趋势。'
+                    : '各次 VM_GC 完成后的 Accumulate 内存未呈现显著上涨趋势。',
                 en: insufficientSamples
-                    ? 'There are too few post-GC memory samples for a reliable trend assessment.'
-                    : 'Accumulate memory after GC does not show a significant rising trend.',
+                    ? 'There are too few post-VM_GC memory samples for a reliable trend assessment.'
+                    : 'Accumulate memory after VM_GC does not show a significant rising trend.',
             }),
         };
     return `<details class="shared-bts-card" data-bts-vm-name="${escapeHtml(analysis.vmName)}" open>
@@ -3681,7 +8018,10 @@ function renderSharedBtsVmAnalysis(analysis, chart, traceStartTsMs) {
           <p>${localized({ zh: '关联页面', en: 'Associated pages' })}: ${escapeHtml(analysis.instanceIds.join(', ') || '-')}</p>
         </article>
         <article class="analysis-item ${trendResult.className}">
-          <h4>${localized({ zh: '分析项二：GC 后 Accumulate 趋势', en: 'Analysis 2: Post-GC Accumulate trend' })} ${trendResult.badge}</h4>
+          <h4>${localized({
+        zh: '分析项二：VM_GC 后 Accumulate 趋势',
+        en: 'Analysis 2: Post-VM_GC Accumulate trend',
+    })} ${trendResult.badge}</h4>
           <p>${trendResult.summary}</p>
           <p>${localized({ zh: '样本数', en: 'Samples' })}: ${trend.sampleCount} · ${localized({
         zh: '首尾稳定水位变化',
@@ -3695,7 +8035,7 @@ function renderSharedBtsVmAnalysis(analysis, chart, traceStartTsMs) {
     </div>
   </details>`;
 }
-function renderPage(page, result) {
+function renderPage(page, result, geckoResult, residual, files) {
     const titleUrl = page.url ? escapeHtml(page.url) : localized({ zh: '（未知 URL）', en: '(unknown URL)' });
     const repeat = page.repeatedFocusIndex !== undefined
         ? ` · ${localized({
@@ -3727,6 +8067,23 @@ function renderPage(page, result) {
         analysisRows.push(`<article class="analysis-item">
       <h4>${localized({ zh: 'MTS VM Pool RSS 增量', en: 'MTS VM Pool RSS increase' })} ${confidenceBadge(page.analysis.mtsPool.confidence)}</h4>
       <strong>${escapeHtml(formatBytes(page.analysis.mtsPool.mtsPoolDeltaBytes))}</strong>
+      <p>${localized({ zh: '区间', en: 'Range' })}: ${escapeHtml(formatTimestamp(page.analysis.mtsPool.startTsMs, result.trace.startTsMs))} – ${escapeHtml(formatTimestamp(page.analysis.mtsPool.endTsMs, result.trace.startTsMs))}</p>
+      <table>
+        <thead><tr>
+          <th>URL</th>
+          <th>${localized({ zh: '引擎实例', en: 'Engine instances' })}</th>
+          <th>Accumulate</th>
+          <th>RSS</th>
+        </tr></thead>
+        <tbody>${page.analysis.mtsPool.pools
+            .map((pool) => `<tr class="${pool.rssDeltaBytes > MTS_POOL_GROWTH_BYTES ? 'issue-row' : ''}">
+              <td class="url-cell">${escapeHtml(pool.url)}</td>
+              <td>${pool.startInstanceCount} → ${pool.endInstanceCount} (${pool.instanceCountDelta >= 0 ? '+' : ''}${pool.instanceCountDelta})</td>
+              <td>${escapeHtml(formatBytes(pool.accumulateDeltaBytes))}</td>
+              <td>${escapeHtml(formatBytes(pool.rssDeltaBytes))}</td>
+            </tr>`)
+            .join('')}</tbody>
+      </table>
     </article>`);
     }
     if (page.analysis.rollback) {
@@ -3742,27 +8099,8 @@ function renderPage(page, result) {
       <p>${localized({ zh: '观察区间', en: 'Observation range' })}: ${escapeHtml(formatTimestamp(page.analysis.rollback.observationStartTsMs, result.trace.startTsMs))} – ${escapeHtml(formatTimestamp(page.analysis.rollback.observationEndTsMs, result.trace.startTsMs))}</p>
     </article>`);
     }
-    if (page.analysis.sharedBtsLeaks.length > 0) {
-        analysisRows.push(`<article class="analysis-item">
-      <h4>${localized({ zh: '共享 BTS 内存回落', en: 'Shared BTS memory rollback' })}</h4>
-      <table>
-        <thead><tr>
-          <th>${localized({ zh: 'GC 完成时间', en: 'GC completion' })}</th>
-          <th>${localized({ zh: 'Accumulate 增量', en: 'Accumulate delta' })}</th>
-          <th>${localized({ zh: 'RSS 增量', en: 'RSS delta' })}</th>
-          <th>${localized({ zh: '判定', en: 'Assessment' })}</th>
-        </tr></thead>
-        <tbody>${page.analysis.sharedBtsLeaks
-            .map((event) => `<tr class="${event.issue ? 'issue-row' : ''}">
-              <td>${escapeHtml(formatTimestamp(event.gcEndTsMs, result.trace.startTsMs))}</td>
-              <td>${escapeHtml(formatBytes(event.accumulateDeltaBytes))}</td>
-              <td>${escapeHtml(formatBytes(event.rssDeltaBytes))}</td>
-              <td>${localized(event.issue ? { zh: '可能泄漏', en: 'Possible leak' } : { zh: '未超过阈值', en: 'Below threshold' })} · ${localized(confidenceCopy(event.confidence))}</td>
-            </tr>`)
-            .join('')}</tbody>
-      </table>
-    </article>`);
-    }
+    if (residual)
+        analysisRows.push(renderResidualAnalysis(residual, result, files));
     if (page.analysis.trends.length > 0) {
         analysisRows.push(`<article class="analysis-item">
       <h4>${localized({ zh: '滚动/滑动趋势判定', en: 'Scrolling/sliding trend assessment' })}</h4>
@@ -3786,7 +8124,13 @@ function renderPage(page, result) {
       </table>
     </article>`);
     }
-    const charts = [page.analysis.memoryChart, page.analysis.componentChart, ...page.analysis.trendCharts]
+    const charts = [
+        page.analysis.memoryChart,
+        page.analysis.componentChart,
+        page.analysis.graphicMemoryChart,
+        page.analysis.canvasResourceChart,
+        ...page.analysis.trendCharts,
+    ]
         .filter((chart) => chart !== undefined)
         .map(renderChart)
         .join('');
@@ -3794,7 +8138,7 @@ function renderPage(page, result) {
         ? `<ul class="notes">${page.analysis.notes.map((note) => `<li>${localized(knownCopy(note))}</li>`).join('')}</ul>`
         : '';
     const sharedBtsName = page.sharedBts ? page.btsVmName : '';
-    return `<details id="${pageAnchorId(page.instanceId)}" class="page-card" data-page-instance-id="${escapeHtml(page.instanceId)}" data-bts-vm-name="${escapeHtml(sharedBtsName)}" ${page.selected ? 'open' : ''}>
+    return `<details id="${pageAnchorId(page.instanceId)}" class="page-card" data-page-instance-id="${escapeHtml(page.instanceId)}" data-bts-vm-name="${escapeHtml(sharedBtsName)}">
     <summary>
       <span class="page-title">${titleUrl}${repeat}</span>
       <span class="page-summary">instance ${page.instanceId} ${selected}</span>
@@ -3804,6 +8148,11 @@ function renderPage(page, result) {
       <table class="basic-info"><tbody>${renderKeyValueRows([
         { label: { zh: 'instance_id', en: 'instance_id' }, value: escapeHtml(page.instanceId) },
         { label: { zh: 'URL', en: 'URL' }, value: escapeHtml(page.url || '-') },
+        ...page_metadata_1.PAGE_METADATA_FIELDS.map((field) => ({
+            label: { zh: field, en: field },
+            value: renderPageMetadataValue(page.metadata?.[field]),
+        })),
+        { label: GECKO_RESULT_LABEL, value: geckoResult },
         {
             label: { zh: '创建时间', en: 'Creation time' },
             value: escapeHtml(formatTimestamp(page.createTsMs, result.trace.startTsMs)),
@@ -3820,10 +8169,28 @@ function renderPage(page, result) {
             value: localized(classificationCopy(page.classification)),
         },
         { label: { zh: 'MTS VM', en: 'MTS VM' }, value: escapeHtml(page.mtsVmType || '-') },
-        { label: { zh: 'BTS VM', en: 'BTS VM' }, value: escapeHtml(page.btsVmType || '-') },
+        {
+            label: { zh: 'BTS VM', en: 'BTS VM' },
+            value: page.btsVmId === undefined && page.btsCreateTsMs === undefined && page.instanceId >= 0
+                ? localized({
+                    zh: '未记录 page_uses_bts_vm，不进行 BTS 内存分析。',
+                    en: 'No page_uses_bts_vm event was recorded; BTS memory analysis does not apply.',
+                })
+                : escapeHtml(page.btsVmType || '-'),
+        },
         { label: { zh: 'BTS 名称', en: 'BTS name' }, value: escapeHtml(page.btsVmName || '-') },
-        { label: { zh: '共享 Context', en: 'Shared context' }, value: yesNo(page.sharedBts) },
-        { label: { zh: 'BTS Generation', en: 'BTS generation' }, value: escapeHtml(page.btsVmGeneration) },
+        {
+            label: { zh: '共享 Context', en: 'Shared context' },
+            value: page.btsVmId === undefined ? '-' : yesNo(page.sharedBts),
+        },
+        {
+            label: { zh: 'BTS Generation', en: 'BTS generation' },
+            value: page.btsVmId === undefined ? '-' : escapeHtml(page.btsVmGeneration),
+        },
+        {
+            label: { zh: 'BTS Slot', en: 'BTS slot' },
+            value: page.btsSlot === undefined ? '-' : `slot_${escapeHtml(page.btsSlot)}`,
+        },
     ])}</tbody></table>
       ${analysisRows.join('')}
       ${notes}
@@ -3831,9 +8198,36 @@ function renderPage(page, result) {
     </div>
   </details>`;
 }
-function renderFurtherAnalysis(result) {
-    const chartsById = new Map(result.sharedBtsHeapCharts.map((chart) => [chart.id, chart]));
-    const vmNamesById = new Map(result.vms.map((vm) => [vm.id, vm.name]));
+function renderVmAndSnapshotSections(result, sortedPages, gecko, files) {
+    const chartsById = new Map(result.sharedBtsSlotCharts.map((chart) => [chart.id, chart]));
+    const mtsPoolRows = result.mtsPoolGrowthEvents.length === 0
+        ? `<p class="empty">${localized({
+            zh: '没有发现超过阈值的 MTS 虚拟机缓存池增长。',
+            en: 'No MTS VM pool growth exceeded the threshold.',
+        })}</p>`
+        : `<table>
+        <thead><tr>
+          <th>${localized({ zh: '页面', en: 'Page' })}</th>
+          <th>URL</th>
+          <th>${localized({ zh: '引擎实例', en: 'Engine instances' })}</th>
+          <th>Accumulate</th>
+          <th>RSS</th>
+          <th>${localized({ zh: '区间', en: 'Range' })}</th>
+        </tr></thead>
+        <tbody>${result.mtsPoolGrowthEvents
+            .flatMap((event) => {
+            const attributedPools = event.pools.filter((pool) => pool.rssDeltaBytes > 0);
+            return (attributedPools.length > 0 ? attributedPools : event.pools).map((pool) => `<tr class="issue-row">
+                <td>${renderPageInstanceLinks([event.instanceId])}</td>
+                <td class="url-cell">${escapeHtml(pool.url)}</td>
+                <td>${pool.startInstanceCount} → ${pool.endInstanceCount} (${pool.instanceCountDelta >= 0 ? '+' : ''}${pool.instanceCountDelta})</td>
+                <td>${escapeHtml(formatBytes(pool.accumulateDeltaBytes))}</td>
+                <td>${escapeHtml(formatBytes(pool.rssDeltaBytes))}</td>
+                <td>${escapeHtml(formatTimestamp(event.startTsMs, result.trace.startTsMs))} – ${escapeHtml(formatTimestamp(event.endTsMs, result.trace.startTsMs))}</td>
+              </tr>`);
+        })
+            .join('')}</tbody>
+      </table>`;
     const sharedBtsVmAnalyses = result.sharedBtsVmAnalyses.length === 0
         ? `<p class="empty">${localized({
             zh: '没有找到支持内存上报的共享 BTS 虚拟机。',
@@ -3851,37 +8245,6 @@ function renderFurtherAnalysis(result) {
             en: 'No shared BTS VM analysis matches the current filter.',
         })}</p>
         </div>`;
-    const leakRows = result.sharedBtsLeakEvents.length === 0
-        ? `<p class="empty">${localized({
-            zh: '没有可展示的共享 BTS 泄漏周期。',
-            en: 'No shared BTS leak cycles are available.',
-        })}</p>`
-        : `<table class="shared-bts-leak-table">
-        <thead><tr>
-          <th>VM</th>
-          <th>${localized({ zh: '页面', en: 'Pages' })}</th>
-          <th>Accumulate</th>
-          <th>RSS</th>
-          <th>${localized({ zh: '快照对', en: 'Snapshot pair' })}</th>
-          <th>${localized({ zh: '判定', en: 'Assessment' })}</th>
-        </tr></thead>
-        <tbody>${result.sharedBtsLeakEvents
-            .map((event) => `<tr class="${event.issue ? 'issue-row' : ''}" data-bts-vm-name="${escapeHtml(vmNamesById.get(event.vmId) ?? '')}">
-              <td>${escapeHtml(event.vmId)}</td>
-              <td>${renderPageInstanceLinks(event.instanceIds)}</td>
-              <td>${escapeHtml(formatBytes(event.accumulateDeltaBytes))}</td>
-              <td>${escapeHtml(formatBytes(event.rssDeltaBytes))}</td>
-              <td>${escapeHtml(event.preSnapshotId ?? '-')} → ${escapeHtml(event.postSnapshotId ?? '-')}</td>
-              <td>${localized(event.issue ? { zh: '可能泄漏', en: 'Possible leak' } : { zh: '未超过阈值', en: 'Below threshold' })}${event.analysable
-            ? ` · ${localized({ zh: '可进行 Snapshot 分析', en: 'Snapshot analysis available' })}`
-            : ''}</td>
-            </tr>`)
-            .join('')}</tbody>
-      </table>
-      <p class="empty filter-empty" data-filter-empty="shared-bts-leaks">${localized({
-            zh: '当前过滤条件下没有共享 BTS 泄漏周期。',
-            en: 'No shared BTS leak cycle matches the current filter.',
-        })}</p>`;
     const snapshotRows = result.snapshots.length === 0
         ? `<p class="empty">${localized({ zh: 'Trace 中没有 JS 堆快照。', en: 'No JS heap snapshot is present.' })}</p>`
         : `<table>
@@ -3889,32 +8252,64 @@ function renderFurtherAnalysis(result) {
           <th>VM</th>
           <th>${localized({ zh: '序号', en: 'Index' })}</th>
           <th>Snapshot ID</th>
+          <th>${localized({ zh: '范围 / 页面 / Slot', en: 'Scope / page / slot' })}</th>
           <th>${localized({ zh: '时间', en: 'Time' })}</th>
           <th>${localized({ zh: 'Dump 耗时', en: 'Dump duration' })}</th>
           <th>Accumulate</th>
           <th>RSS</th>
+          <th>${localized({ zh: '完整性 / 归属', en: 'Integrity / identity' })}</th>
         </tr></thead>
         <tbody>${result.snapshots
             .map((snapshot) => `<tr>
-              <td>${escapeHtml(snapshot.vmId)}</td>
+              <td>${escapeHtml(snapshot.assignedVmId ?? snapshot.vmId)}</td>
               <td>${snapshot.index}</td>
-              <td class="mono">${escapeHtml(snapshot.snapshotId)}</td>
-              <td>${escapeHtml(formatTimestamp(snapshot.willTsMs, result.trace.startTsMs))}</td>
-              <td>${snapshot.dumpDurationMs.toFixed(1)}ms</td>
+              <td class="mono">${snapshotLink(snapshot, result)}</td>
+              <td>${escapeHtml(snapshot.kind)} / ${snapshot.instanceId ?? '-'} / ${snapshot.slotId ?? '-'}</td>
+              <td>${escapeHtml(formatTimestamp(snapshot.captureTsMs, result.trace.startTsMs))}</td>
+              <td>${snapshot.dumpDurationMs === undefined ? '-' : `${snapshot.dumpDurationMs.toFixed(1)}ms`}</td>
               <td>${escapeHtml(formatBytes(snapshot.memory.accumulateBytes))}</td>
               <td>${escapeHtml(formatBytes(snapshot.memory.rssBytes))}</td>
+              <td>${snapshotIntegrity(snapshot)} ${localized(knownCopy(snapshot.identityError ?? ''))}</td>
             </tr>`)
             .join('')}</tbody>
       </table>`;
-    return `<section>
-    <h2>${localized({ zh: '进一步分析', en: 'Further analysis' })}</h2>
-    <h3>${localized({ zh: '共享的 BTS 虚拟机堆大小曲线', en: 'Shared BTS VM heap size curves' })}</h3>
+    return `<section id="mts-pool">
+    <h2>${localized(REPORT_SECTIONS['mts-pool'])}</h2>
+    <div class="report-table-wrap">${mtsPoolRows}</div>
+  </section>
+  <section id="shared-bts">
+    <h2>${localized(REPORT_SECTIONS['shared-bts'])}</h2>
     ${sharedBtsVmAnalyses}
-    <h3>${localized({ zh: '共享 BTS 泄漏周期', en: 'Shared BTS leak cycles' })}</h3>
-    ${leakRows}
-    <h3>${localized({ zh: 'JS 引擎堆快照', en: 'JS heap snapshots' })}</h3>
-    ${snapshotRows}
+  </section>
+  ${renderGraphicAnalysis(result)}
+  <section id="snapshots">
+    <h2>${localized(REPORT_SECTIONS.snapshots)}</h2>
+    ${renderPageResourceMetadata(sortedPages, gecko)}
+    ${renderSourceBindings(result, files)}
+    <h3 id="snapshot-inventory">${localized(SNAPSHOT_SUBSECTIONS['snapshot-inventory'])}</h3>
+    <div class="report-table-wrap">${snapshotRows}</div>
   </section>`;
+}
+function renderReportNavigation(pages, residualByInstance, showGraphic) {
+    const confirmed = (page) => residualByInstance.get(page.instanceId)?.status === 'confirmed';
+    const marker = `<svg class="toc-confirmed" role="img" viewBox="0 0 16 16"><title class="i18n" data-zh="已确认泄漏" data-en="Confirmed leak">已确认泄漏</title><circle cx="8" cy="8" r="7" fill="currentColor"/><path d="M8 4.3v4.3M8 11.4v.1" stroke="white" stroke-width="1.7" stroke-linecap="round"/></svg>`;
+    const link = (id, label, marked = false) => `<a href="#${escapeHtml(encodeURIComponent(id))}" data-report-target="${escapeHtml(id)}">${label}${marked ? marker : ''}</a>`;
+    return `<aside class="report-sidebar">
+    <details class="report-toc" open>
+      <summary>${localized({ zh: '目录', en: 'Contents' })}</summary>
+      <nav aria-label="报告目录 / Report contents"><ul>${Object.entries(REPORT_SECTIONS)
+        .filter(([id]) => id !== 'krypton' || showGraphic)
+        .map(([id, title]) => {
+        const children = id === 'page-analysis'
+            ? pages.map((page) => link(pageAnchorId(page.instanceId), `instance ${escapeHtml(page.instanceId)}`, confirmed(page)))
+            : id === 'snapshots'
+                ? Object.entries(SNAPSHOT_SUBSECTIONS).map(([childId, title]) => link(childId, localized(title)))
+                : [];
+        return `<li>${link(id, localized(title), id === 'page-analysis' && pages.some(confirmed))}${children.length ? `<ul>${children.map((child) => `<li>${child}</li>`).join('')}</ul>` : ''}</li>`;
+    })
+        .join('')}</ul></nav>
+    </details>
+  </aside>`;
 }
 function chartScript(charts, traceStartMs) {
     const chartJson = JSON.stringify(Object.fromEntries(charts.map((chart) => [chart.id, chart]))).replace(/</g, '\\u003c');
@@ -3925,11 +8320,14 @@ function chartScript(charts, traceStartMs) {
     const colors = ['#2563eb', '#dc2626', '#059669', '#7c3aed', '#ea580c', '#0891b2', '#be123c', '#4f46e5'];
     const eventColors = {
       'RunGC': '#d97706',
+      'VM_GC': '#dc2626',
       'destroy_vm_instance': '#dc2626',
       'page_uses_bts_vm': '#2563eb',
       'BTSRuntime::Destroy': '#7c3aed',
-      'will_capture_snapshot': '#059669',
-      'shared_bts_possible_leak': '#e11d48',
+      'capture_snapshot': '#059669',
+      'bts_residual_confirmed': '#e11d48',
+      'LynxShell::Create': '#2563eb',
+      'LynxShell::~LynxShell': '#7c3aed',
     };
     let currentLanguage = 'zh';
     const seriesLabels = {
@@ -3941,23 +8339,41 @@ function chartScript(charts, traceStartMs) {
       'BTS Accumulate': { zh: 'BTS Accumulate', en: 'BTS Accumulate' },
       'MTS RSS': { zh: 'MTS RSS', en: 'MTS RSS' },
       'MTS Accumulate': { zh: 'MTS Accumulate', en: 'MTS Accumulate' },
+      'BTS Accumulate after VM_GC': { zh: 'VM_GC 后 BTS Accumulate', en: 'BTS Accumulate after VM_GC' },
     };
     const eventLabels = {
       'RunGC': { zh: 'RunGC', en: 'RunGC' },
+      'VM_GC': { zh: 'VM_GC', en: 'VM_GC' },
       'destroy_vm_instance': { zh: 'VM 销毁', en: 'VM destroyed' },
       'page_uses_bts_vm': { zh: '页面进入 BTS', en: 'Page entered BTS' },
       'BTSRuntime::Destroy': { zh: '页面退出 BTS', en: 'Page left BTS' },
-      'will_capture_snapshot': { zh: '堆快照', en: 'Heap snapshot' },
-      'shared_bts_possible_leak': { zh: '共享 BTS 可能泄漏', en: 'Possible shared BTS leak' },
+      'capture_snapshot': { zh: '堆快照', en: 'Heap snapshot' },
+      'bts_residual_confirmed': { zh: 'BTS 页面泄漏（点击查看）', en: 'BTS page leak (click to view)' },
+      'LynxShell::Create': { zh: '页面创建 · LynxShell::Create', en: 'Page created · LynxShell::Create' },
+      'LynxShell::~LynxShell': { zh: '页面销毁结束 · LynxShell::~LynxShell', en: 'Page destruction completed · LynxShell::~LynxShell' },
     };
     const confidenceLabels = {
       high: { zh: '高置信度', en: 'High confidence' },
       medium: { zh: '中等置信度', en: 'Medium confidence' },
       low: { zh: '低置信度', en: 'Low confidence' },
     };
-    const seriesLabel = (name) => seriesLabels[name]?.[currentLanguage] || name;
+    const graphicsLabels = Object.fromEntries(Object.values(charts).flatMap((chart) => [...chart.series, ...(chart.graphics?.comparisons || [])])
+      .filter((series) => series.label).map((series) => [series.name, series.label]));
+    const seriesLabel = (name) => (graphicsLabels[name] || seriesLabels[name])?.[currentLanguage] || name;
     const eventLabel = (name) => eventLabels[name]?.[currentLanguage] || name;
     const eventColor = (name) => eventColors[name] || '#475569';
+    const seriesColor = (series, index) => {
+      if (series.color) return series.color;
+      if (series.colorKey) {
+        let hash = 0;
+        for (const c of series.colorKey) hash = (hash * 31 + c.charCodeAt(0)) >>> 0;
+        return 'hsl(' + (hash % 360) + ' 62% 47%)';
+      }
+      if (series.slotId === 0) return '#64748b';
+      if (series.slotId === 1) return '#2563eb';
+      if (series.slotId === 2) return '#ea580c';
+      return series.slotId === undefined ? colors[index % colors.length] : 'hsl(' + ((series.slotId * 47) % 360) + ' 62% 47%)';
+    };
     const escapeMarkup = (value) => String(value ?? '')
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
@@ -3973,6 +8389,17 @@ function chartScript(charts, traceStartMs) {
       if (abs >= 1024) return sign + (abs / 1024).toFixed(2) + ' KiB';
       return Math.round(value) + ' B';
     };
+    const positionTooltip = (element, canvasWidth, canvasHeight, mouseX, mouseY, fixedTop) => {
+      const tooltipWidth = element.offsetWidth;
+      const tooltipHeight = element.offsetHeight;
+      let left = mouseX + 14;
+      if (left + tooltipWidth > canvasWidth - 8) left = mouseX - tooltipWidth - 14;
+      const maxLeft = Math.max(8, canvasWidth - tooltipWidth - 8);
+      element.style.left = Math.max(8, Math.min(maxLeft, left)) + 'px';
+      const top = fixedTop ?? mouseY - 70;
+      const maxTop = Math.max(8, canvasHeight - tooltipHeight - 8);
+      element.style.top = Math.max(8, Math.min(maxTop, top)) + 'px';
+    };
     const hiddenSeriesByChart = new Map();
     const renderLegend = (root, chart, hiddenSeries) => {
       const legend = root.querySelector('.chart-legend');
@@ -3985,7 +8412,7 @@ function chartScript(charts, traceStartMs) {
         button.setAttribute('aria-pressed', String(!hidden));
         button.title = currentLanguage === 'zh' ? '点击显示或隐藏该数据' : 'Click to show or hide this series';
         const marker = document.createElement('i');
-        marker.style.background = colors[index % colors.length];
+        marker.style.background = seriesColor(series, index);
         const label = document.createElement('span');
         label.textContent = seriesLabel(series.name);
         button.append(marker, label);
@@ -4009,11 +8436,22 @@ function chartScript(charts, traceStartMs) {
     };
     const render = (root) => {
       const chart = charts[root.dataset.chartId];
-      if (!chart || chart.series.length === 0) return;
+      if (!chart || chart.series.length === 0 || root.closest('details:not([open])')) return;
       const canvas = root.querySelector('canvas');
+      let hoverOverlay = root.querySelector('.chart-hover-overlay');
+      if (!hoverOverlay) {
+        hoverOverlay = document.createElement('canvas');
+        hoverOverlay.className = 'chart-hover-overlay';
+        canvas.after(hoverOverlay);
+      }
       const tooltip = root.querySelector('.chart-tooltip');
+      const stackedArea =
+        chart.renderMode === 'stacked-area' || chart.series.some((series) => series.renderMode === 'stacked-area');
+      const isStackedSeries = (series) => (series.renderMode || chart.renderMode || 'line') === 'stacked-area';
+      const areaSeries = chart.series.filter(isStackedSeries);
       const intervalBars =
         chart.renderMode === 'interval-bars' || chart.series.some((series) => series.renderMode === 'interval-bars');
+      const detailedChart = intervalBars || stackedArea || !!chart.graphics;
       const hiddenSeries = hiddenSeriesByChart.get(chart.id) || new Set();
       hiddenSeriesByChart.set(chart.id, hiddenSeries);
       renderLegend(root, chart, hiddenSeries);
@@ -4022,17 +8460,24 @@ function chartScript(charts, traceStartMs) {
         .filter((item) => !hiddenSeries.has(item.series.name));
       const rect = root.getBoundingClientRect();
       const width = Math.max(640, rect.width);
-      const height = intervalBars ? 390 : 320;
+      const height = detailedChart ? 390 : 320;
       const ratio = window.devicePixelRatio || 1;
       canvas.width = width * ratio;
       canvas.height = height * ratio;
       canvas.style.width = width + 'px';
       canvas.style.height = height + 'px';
+      hoverOverlay.width = width * ratio;
+      hoverOverlay.height = height * ratio;
+      hoverOverlay.style.width = width + 'px';
+      hoverOverlay.style.height = height + 'px';
       const ctx = canvas.getContext('2d');
+      const hoverCtx = hoverOverlay.getContext('2d');
       ctx.scale(ratio, ratio);
-      const pad = { left: 72, right: 20, top: 22, bottom: intervalBars ? 120 : 46 };
-      const all = visibleSeries.flatMap((item) => item.series.points);
-      if (all.length === 0) {
+      hoverCtx.scale(ratio, ratio);
+      const clearHoverPoints = () => hoverCtx.clearRect(0, 0, width, height);
+      const pad = { left: 72, right: 20, top: 22, bottom: detailedChart ? 120 : 46 };
+      const all = visibleSeries.flatMap((item) => item.series.points).filter((point) => !point.unavailable);
+      if (all.length === 0 && !chart.graphics) {
         tooltip.style.display = 'none';
         ctx.fillStyle = '#64748b';
         ctx.font = '13px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
@@ -4045,15 +8490,29 @@ function chartScript(charts, traceStartMs) {
       }
       const minX = chart.xStartTsMs ?? Math.min(...all.map((point) => point.tsMs));
       const maxX = chart.xEndTsMs ?? Math.max(...all.map((point) => point.tsMs));
-      let minY = Math.min(...all.map((point) => point.value));
-      let maxY = Math.max(...all.map((point) => point.value));
+      const pointAtOrBefore = (series, ts) =>
+        [...series.points].reverse().find((point) => point.tsMs <= ts);
+      const knownValue = (point) => point && !point.unavailable ? point.value : 0;
+      let minY = all.length ? Math.min(...all.map((point) => point.value)) : 0;
+      let maxY = all.length ? Math.max(...all.map((point) => point.value)) : 1;
+      if (stackedArea) {
+        const timestamps = [...new Set(all.map((point) => point.tsMs))];
+        minY = Math.min(0, minY);
+        maxY = Math.max(
+          maxY,
+          ...timestamps.map((ts) =>
+            visibleSeries.filter((item) => isStackedSeries(item.series))
+              .reduce((total, item) => total + knownValue(pointAtOrBefore(item.series, ts)), 0),
+          ),
+        );
+      }
       if (chart.zeroBaseline) {
         minY = Math.min(0, minY);
         maxY = Math.max(0, maxY);
       }
-      if (minY === maxY) { minY -= 1; maxY += 1; }
+      if (minY === maxY) { if (!chart.zeroBaseline) minY -= 1; maxY += 1; }
       const yMargin = (maxY - minY) * 0.08;
-      if (!intervalBars || minY < 0) minY -= yMargin;
+      if (!detailedChart || minY < 0) minY -= yMargin;
       maxY += yMargin;
       const x = (value) => pad.left + ((value - minX) / Math.max(1, maxX - minX)) * (width - pad.left - pad.right);
       const y = (value) => pad.top + (1 - (value - minY) / (maxY - minY)) * (height - pad.top - pad.bottom);
@@ -4066,7 +8525,7 @@ function chartScript(charts, traceStartMs) {
         const value = minY + ((maxY - minY) * i) / 4;
         const py = y(value);
         ctx.beginPath(); ctx.moveTo(pad.left, py); ctx.lineTo(width - pad.right, py); ctx.stroke();
-        ctx.fillText(format(value, visibleSeries[0].series.unit), 4, py + 4);
+        ctx.fillText(format(value, chart.series[0].unit), 4, py + 4);
       }
       if (chart.zeroBaseline) {
         const zeroY = y(0);
@@ -4089,13 +8548,41 @@ function chartScript(charts, traceStartMs) {
         ctx.fillText(
           ((value - traceStartMs) / 1000).toFixed(1) + 's',
           px,
-          intervalBars ? height - 10 : plotBottom + 18,
+          detailedChart ? height - 10 : plotBottom + 18,
         );
       }
       ctx.textAlign = 'left';
-      visibleSeries.forEach(({ series, index }) => {
-        const color = colors[index % colors.length];
+      visibleSeries.forEach(({ series, index }, visibleIndex) => {
+        const color = seriesColor(series, index);
         const seriesRenderMode = series.renderMode || chart.renderMode || 'line';
+        if (seriesRenderMode === 'stacked-area') {
+          ctx.save();
+          ctx.fillStyle = color;
+          ctx.globalAlpha = 0.72;
+          series.points.forEach((point, pointIndex) => {
+            if (point.unavailable || point.value === 0) return;
+            const nextPoint = series.points[pointIndex + 1];
+            const startTsMs = Math.max(minX, point.tsMs);
+            const endTsMs = Math.min(maxX, nextPoint?.tsMs ?? maxX);
+            if (endTsMs <= startTsMs) return;
+            const bottomValue = visibleSeries
+              .slice(0, visibleIndex)
+              .filter((item) => isStackedSeries(item.series))
+              .reduce(
+                (total, item) => total + knownValue(pointAtOrBefore(item.series, point.tsMs)),
+                0,
+              );
+            const topValue = bottomValue + point.value;
+            ctx.fillRect(
+              x(startTsMs),
+              y(topValue),
+              Math.max(1, x(endTsMs) - x(startTsMs)),
+              y(bottomValue) - y(topValue),
+            );
+          });
+          ctx.restore();
+          return;
+        }
         if (seriesRenderMode === 'interval-bars') {
           const zeroY = y(0);
           ctx.save();
@@ -4119,18 +8606,56 @@ function chartScript(charts, traceStartMs) {
           return;
         }
         ctx.strokeStyle = color;
-        ctx.lineWidth = intervalBars ? 1.25 : 2;
+        ctx.lineWidth = detailedChart ? 1.25 : 2;
         ctx.beginPath();
+        let previous;
         series.points.forEach((point, pointIndex) => {
+          if (point.unavailable) {
+            if (chart.graphics && previous) ctx.lineTo(x(point.tsMs), y(previous.value));
+            previous = undefined;
+            return;
+          }
           const px = x(point.tsMs); const py = y(point.value);
-          if (pointIndex === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+          if (!previous) ctx.moveTo(px, py);
+          else {
+            if (chart.graphics && series.interpolation !== 'linear') ctx.lineTo(px, y(previous.value));
+            ctx.lineTo(px, py);
+          }
+          previous = point;
         });
         ctx.stroke();
+        if (chart.graphics) {
+          const first = series.points.find((point) => !point.unavailable);
+          if (first) { ctx.fillStyle = color; ctx.beginPath(); ctx.arc(x(first.tsMs), y(first.value), 2.5, 0, Math.PI * 2); ctx.fill(); }
+        }
+      });
+      const chartEvents = [...(chart.events || [])]
+        .filter((item) => item.tsMs >= minX && item.tsMs <= maxX)
+        .filter((item) => !chart.graphics?.filterPageEvents ||
+          !document.getElementById('page-instance-' + item.instanceId)?.classList.contains('filtered-out'))
+        .sort((left, right) => left.tsMs - right.tsMs || left.name.localeCompare(right.name));
+      const verticalEventMarkers = chartEvents
+        .filter((item) => item.renderMode === 'vertical-line')
+        .map((item) => ({ item, px: x(item.tsMs) }));
+      verticalEventMarkers.forEach((marker, index) => {
+        ctx.save();
+        ctx.strokeStyle = eventColor(marker.item.name);
+        ctx.fillStyle = eventColor(marker.item.name);
+        ctx.lineWidth = 1;
+        ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        ctx.moveTo(marker.px, pad.top);
+        ctx.lineTo(marker.px, plotBottom);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.font = '600 10px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+        ctx.textAlign = marker.px > width - pad.right - 40 ? 'right' : 'left';
+        ctx.fillText('GC', marker.px + (ctx.textAlign === 'right' ? -3 : 3), pad.top + 11 + (index % 2) * 12);
+        ctx.restore();
       });
       const markerLanes = [-Infinity, -Infinity, -Infinity, -Infinity];
-      const eventMarkers = [...(chart.events || [])]
-        .filter((item) => item.tsMs >= minX && item.tsMs <= maxX)
-        .sort((left, right) => left.tsMs - right.tsMs || left.name.localeCompare(right.name))
+      const eventMarkers = chartEvents
+        .filter((item) => item.renderMode !== 'vertical-line')
         .map((item) => {
           const px = x(item.tsMs);
           let lane = markerLanes.findIndex((lastX) => px - lastX >= 18);
@@ -4147,7 +8672,7 @@ function chartScript(charts, traceStartMs) {
         ctx.fillStyle = color;
         ctx.strokeStyle = color;
         ctx.lineWidth = 1;
-        if (marker.item.name === 'shared_bts_possible_leak') {
+        if (marker.item.name === 'bts_residual_confirmed') {
           ctx.beginPath();
           ctx.moveTo(marker.px, plotBottom + 2);
           ctx.lineTo(marker.px - 5, marker.top);
@@ -4204,17 +8729,34 @@ function chartScript(charts, traceStartMs) {
         if (item.rssDeltaBytes !== undefined) {
           rows.push('<div>RSS: ' + escapeMarkup(format(item.rssDeltaBytes, 'bytes')) + '</div>');
         }
+        if (item.slotId !== undefined) rows.push('<div>slot_' + escapeMarkup(item.slotId) + '</div>');
+        if (item.residualBytes !== undefined) {
+          rows.push('<div>' + (currentLanguage === 'zh' ? '残留量' : 'Residual') + ': ' +
+            escapeMarkup(format(item.residualBytes, 'bytes')) + '</div>');
+        }
+        if (item.leakBytes !== undefined) {
+          rows.push('<div>' + (currentLanguage === 'zh' ? '可量化泄漏量' : 'Quantified leak size') + ': ' +
+            escapeMarkup(format(item.leakBytes, 'bytes')) + '</div>');
+          rows.push('<div>' + escapeMarkup(item.leakSizeBasisText?.[currentLanguage] || item.leakSizeBasis || '') + '</div>');
+        }
         if (item.url) rows.push('<div class="tooltip-url">URL: ' + escapeMarkup(item.url) + '</div>');
         if (item.snapshotId) rows.push('<div>' + snapshotLabel + ': ' + escapeMarkup(item.snapshotId) + '</div>');
         tooltip.innerHTML = rows.join('');
         tooltip.style.display = 'block';
-        tooltip.style.left = Math.max(8, Math.min(width - 610, mouseX + 14)) + 'px';
-        tooltip.style.top = Math.min(height - 120, Math.max(8, mouseY - 70)) + 'px';
+        positionTooltip(tooltip, width, height, mouseX, mouseY);
+      };
+      canvas.onclick = (event) => {
+        const bounds = canvas.getBoundingClientRect();
+        const marker = eventMarkers.find((m) => m.item.reportAnchor &&
+          event.clientX - bounds.left >= m.left - 3 && event.clientX - bounds.left <= m.right + 3 &&
+          event.clientY - bounds.top >= m.top - 5 && event.clientY - bounds.top <= m.bottom + 5);
+        if (marker) document.dispatchEvent(new CustomEvent('report-navigate', { detail: marker.item.reportAnchor }));
       };
       canvas.onmousemove = (event) => {
         const bounds = canvas.getBoundingClientRect();
         const mouseX = event.clientX - bounds.left;
         const mouseY = event.clientY - bounds.top;
+        clearHoverPoints();
         const eventMarker = eventMarkers
           .filter(
             (marker) =>
@@ -4228,6 +8770,13 @@ function chartScript(charts, traceStartMs) {
           showEventTooltip(eventMarker, mouseX, mouseY);
           return;
         }
+        const verticalEventMarker = verticalEventMarkers
+          .filter((marker) => Math.abs(marker.px - mouseX) <= 4 && mouseY >= pad.top && mouseY <= plotBottom)
+          .sort((left, right) => Math.abs(left.px - mouseX) - Math.abs(right.px - mouseX))[0];
+        if (verticalEventMarker) {
+          showEventTooltip(verticalEventMarker, mouseX, mouseY);
+          return;
+        }
         if (mouseX < pad.left || mouseX > width - pad.right || mouseY > plotBottom) {
           tooltip.style.display = 'none';
           return;
@@ -4236,13 +8785,13 @@ function chartScript(charts, traceStartMs) {
         const rows = visibleSeries
           .map(({ series, index }) => {
             const seriesRenderMode = series.renderMode || chart.renderMode || 'line';
-            const nearest = seriesRenderMode === 'interval-bars'
-              ? [...series.points].reverse().find((point) => point.tsMs <= ts) || series.points[0]
-              : series.points.reduce(
+            const nearest = (chart.graphics && series.interpolation !== 'linear') || seriesRenderMode === 'interval-bars' || seriesRenderMode === 'stacked-area'
+              ? pointAtOrBefore(series, ts)
+              : (chart.graphics && ts < (series.points[0]?.tsMs ?? Infinity)) ? undefined : series.points.reduce(
                   (best, point) => (Math.abs(point.tsMs - ts) < Math.abs(best.tsMs - ts) ? point : best),
                   series.points[0],
                 );
-            return { series, nearest, color: colors[index % colors.length] };
+            return { series, nearest: nearest || (chart.graphics ? { tsMs: ts, value: 0, unavailable: 'not yet reported' } : undefined), color: seriesColor(series, index) };
           })
           .filter((row) => row.nearest);
         if (rows.length === 0) return;
@@ -4256,17 +8805,74 @@ function chartScript(charts, traceStartMs) {
               ': ' +
               escapeMarkup([...loadedInstanceIds].sort((left, right) => left - right).join(', ') || '-') +
               '</div>';
-        tooltip.innerHTML = '<strong>t=' + ((rows[0].nearest.tsMs - traceStartMs) / 1000).toFixed(3) + 's</strong>' +
+        const total = areaSeries.reduce((sum, series) => sum + knownValue(pointAtOrBefore(series, ts)), 0);
+        const knownAreaCount = areaSeries.filter((series) => {
+          const point = pointAtOrBefore(series, ts);
+          return point && !point.unavailable;
+        }).length;
+        const partial = areaSeries.length === 0 || areaSeries.some((series) => {
+          const point = pointAtOrBefore(series, ts);
+          return !point || point.unavailable || point.partial;
+        });
+        const rowLabel = (row) => {
+          if (row.series.slotId === undefined || row.series.slotId < 3) return seriesLabel(row.series.name);
+          const instanceIds = row.nearest.instanceIds || [];
+          const destroyedInstanceIds = row.nearest.destroyedInstanceIds || [];
+          if (instanceIds.length === 1) {
+            return 'slot_' + row.series.slotId + ' (instance_id=' + instanceIds[0] +
+              (destroyedInstanceIds.includes(instanceIds[0]) ? ', destroyed' : '') + ')';
+          }
+          if (instanceIds.length > 1) {
+            return 'slot_' + row.series.slotId + ' (instance_ids=' + instanceIds.join(', ') + ')';
+          }
+          return 'slot_' + row.series.slotId;
+        };
+        let stackedValue = 0;
+        rows.forEach((row) => {
+          if (row.nearest.unavailable) return;
+          if (isStackedSeries(row.series)) stackedValue += row.nearest.value;
+          const pointValue = isStackedSeries(row.series) ? stackedValue : row.nearest.value;
+          hoverCtx.save();
+          hoverCtx.fillStyle = row.color;
+          hoverCtx.strokeStyle = '#fff';
+          hoverCtx.lineWidth = 1.5;
+          hoverCtx.beginPath();
+          hoverCtx.arc(x(chart.graphics && row.series.interpolation !== 'linear' ? ts : row.nearest.tsMs), y(pointValue), 4, 0, Math.PI * 2);
+          hoverCtx.fill();
+          hoverCtx.stroke();
+          hoverCtx.restore();
+        });
+        const graphicSummary = chart.graphics ? (
+          (stackedArea ? '<div>' + (currentLanguage === 'zh' ? (partial ? '已知分量合计 / 占比' : '全部分量合计 / 占比') :
+            (partial ? 'Known-part sum / shares' : 'All-part sum / shares')) + ': ' + (knownAreaCount ? format(total, 'bytes') : '—') + '</div>' : '') +
+          (chart.graphics.comparisons || []).map((series) => {
+            const point = pointAtOrBefore(series, ts);
+            return '<div>' + escapeMarkup(seriesLabel(series.name)) + ' (' + (currentLanguage === 'zh' ? (point?.partial ? '已知部分对照' : '总量对照') : (point?.partial ? 'known-part comparison' : 'comparison')) + '): ' +
+              (point && !point.unavailable ? format(point.value, 'bytes') : '—') + '</div>';
+          }).join('') + '<div>' + (currentLanguage === 'zh' ? '上报值可能来自缓存；非 PSS / VM 内存。' : 'Reports may be cached; not PSS / VM memory.') + '</div>'
+        ) : '';
+        tooltip.innerHTML = '<strong>t=' + (((chart.graphics ? ts : rows[0].nearest.tsMs) - traceStartMs) / 1000).toFixed(3) + 's</strong>' +
           rows.map((row) => '<div><i style="background:' + row.color + '"></i>' +
-            seriesLabel(row.series.name) + ': ' + format(row.nearest.value, row.series.unit) + '</div>').join('') +
-          alivePages;
+            escapeMarkup(rowLabel(row)) + ': ' +
+            (row.nearest.unavailable ? (currentLanguage === 'zh' ? '未知 / 缺失 / 冲突' : 'Unknown / missing / conflicting') :
+              format(row.nearest.value, row.series.unit) +
+              (row.nearest.partial ? (currentLanguage === 'zh' ? '（已知部分）' : ' (known part)') : '') +
+              (isStackedSeries(row.series) ? ' (' + (total > 0 ? (row.nearest.value / total) * 100 : 0).toFixed(2) + '%)' : '')) +
+            '</div>').join('') +
+          graphicSummary + alivePages;
         tooltip.style.display = 'block';
-        tooltip.style.left = Math.min(width - 250, Math.max(8, mouseX + 14)) + 'px';
-        tooltip.style.top = '14px';
+        positionTooltip(tooltip, width, height, mouseX, mouseY, 14);
       };
-      canvas.onmouseleave = () => { tooltip.style.display = 'none'; };
+      canvas.onmouseleave = () => {
+        clearHoverPoints();
+        tooltip.style.display = 'none';
+      };
     };
     const renderAll = () => document.querySelectorAll('.chart').forEach(render);
+    document.addEventListener('report-filter-change', renderAll);
+    document.addEventListener('toggle', ({ target }) => {
+      if (target instanceof HTMLDetailsElement && target.open) target.querySelectorAll('.chart').forEach(render);
+    }, true);
     const setLanguage = (language) => {
       currentLanguage = language === 'en' ? 'en' : 'zh';
       document.documentElement.lang = currentLanguage === 'zh' ? 'zh-CN' : 'en';
@@ -4293,26 +8899,32 @@ function reportFilterScript() {
   (() => {
     const checkboxes = [...document.querySelectorAll('.bts-filter-checkbox')];
     if (checkboxes.length === 0) return;
+    const filterNames = new Set(checkboxes.map(input=>input.value));
     const pageCards = [...document.querySelectorAll('.page-card[data-bts-vm-name]')];
     const sharedBtsCards = [...document.querySelectorAll('.shared-bts-card[data-bts-vm-name]')];
-    const leakTable = document.querySelector('.shared-bts-leak-table');
-    const leakRows = [...document.querySelectorAll('.shared-bts-leak-table tbody tr[data-bts-vm-name]')];
     const issueCards = [...document.querySelectorAll('.issue[data-bts-vm-names]')];
     const pageCount = document.querySelector('[data-filter-page-count]');
     const issueCount = document.querySelector('[data-filter-issue-count]');
     const conclusion = document.querySelector('[data-filter-conclusion]');
     const emptyPages = document.querySelector('[data-filter-empty="pages"]');
     const emptySharedBts = document.querySelector('[data-filter-empty="shared-bts"]');
-    const emptyLeakRows = document.querySelector('[data-filter-empty="shared-bts-leaks"]');
+    const confirmedMarker = document.querySelector('[data-report-target="page-analysis"] .toc-confirmed');
     const selectedVmNames = () => new Set(checkboxes.filter((input) => input.checked).map((input) => input.value));
     const setVisible = (element, visible) => element.classList.toggle('filtered-out', !visible);
     const update = () => {
       const selected = selectedVmNames();
+      const allSelected = selected.size === filterNames.size;
       let visiblePages = 0;
+      const visibleStatuses = [];
       pageCards.forEach((card) => {
-        const visible = selected.has(card.dataset.btsVmName || '');
+        const name = card.dataset.btsVmName;
+        const visible = selected.has(name) || (allSelected && !name && Number(card.dataset.pageInstanceId)>=0);
         setVisible(card, visible);
-        if (visible) visiblePages += 1;
+        if (visible) {
+          visiblePages += 1;
+          const residual = card.querySelector('.residual-card');
+          if (residual) visibleStatuses.push(residual.dataset.status);
+        }
       });
       let visibleSharedBts = 0;
       sharedBtsCards.forEach((card) => {
@@ -4320,13 +8932,11 @@ function reportFilterScript() {
         setVisible(card, visible);
         if (visible) visibleSharedBts += 1;
       });
-      let visibleLeakRows = 0;
-      leakRows.forEach((row) => {
-        const visible = selected.has(row.dataset.btsVmName || '');
-        setVisible(row, visible);
-        if (visible) visibleLeakRows += 1;
-      });
-      if (leakTable) setVisible(leakTable, visibleLeakRows > 0);
+      if (confirmedMarker) setVisible(confirmedMarker, visibleStatuses.includes('confirmed'));
+      for (const [name, statuses] of [['confirmed', ['confirmed']], ['suspected', ['suspected', 'retained']], ['incomplete', ['pending', 'failed', 'insufficient']]]) {
+        const count = visibleStatuses.filter((status) => statuses.includes(status)).length;
+        document.querySelector('[data-residual-count="' + name + '"]').textContent = String(count);
+      }
       let visibleIssues = 0;
       issueCards.forEach((card) => {
         let vmNames = [];
@@ -4341,7 +8951,6 @@ function reportFilterScript() {
       });
       if (emptyPages) emptyPages.classList.toggle('visible', visiblePages === 0);
       if (emptySharedBts) emptySharedBts.classList.toggle('visible', visibleSharedBts === 0);
-      if (emptyLeakRows) emptyLeakRows.classList.toggle('visible', leakRows.length > 0 && visibleLeakRows === 0);
       if (pageCount) pageCount.textContent = String(visiblePages);
       if (issueCount) issueCount.textContent = String(visibleIssues);
       if (conclusion) {
@@ -4355,7 +8964,10 @@ function reportFilterScript() {
           : english
             ? 'No high- or medium-confidence memory issue matches the current BTS VM filter.'
             : '当前 BTS 虚拟机过滤条件下未发现规则命中的高或中置信度内存问题。';
+        const unresolved = visibleStatuses.filter((status) => ['pending', 'failed', 'insufficient', 'retained', 'suspected'].includes(status)).length;
+        if (unresolved) conclusion.textContent += english ? ' ' + unresolved + ' page(s) still require verification.' : ' 另有 ' + unresolved + ' 页待分析或核实，不能据此排除泄漏。';
       }
+      document.dispatchEvent(new Event('report-filter-change'));
     };
     checkboxes.forEach((checkbox) => checkbox.addEventListener('change', update));
     document.querySelectorAll('[data-language]').forEach((button) => {
@@ -4368,46 +8980,335 @@ function reportFilterScript() {
 function pageNavigationScript() {
     return `<script>
   (() => {
+    // Local file navigation is blocked inside the opaque-origin child. Keep its sandbox
+    // intact and open only a user-activated source link from an actual report frame.
+    window.addEventListener('message', event => {
+      const href = event.data?.href;
+      if (event.data?.type !== 'lynx-open-source' || !navigator.userActivation?.isActive ||
+          typeof href !== 'string' || !Array.from(document.querySelectorAll('.residual-child iframe')).some(f => f.contentWindow === event.source)) return;
+      if (!/^report-sources\\/[a-f0-9]{64}\\.html(?:#L[1-9]\\d*)?$/.test(href) && !/^https?:\\/\\/[^/]/i.test(href)) return;
+      const url = new URL(href, location.href);
+      window.open(url.href, '_blank', 'noopener,noreferrer');
+    });
     document.addEventListener('click', (event) => {
       const target = event.target;
       if (!(target instanceof Element)) return;
-      const link = target.closest('.page-instance-link');
-      if (!link) return;
-      const instanceId = link.dataset.pageInstanceId;
-      if (!instanceId) return;
-      const card = document.getElementById('page-instance-' + instanceId);
-      if (!card) return;
-      event.preventDefault();
-      card.open = true;
-      history.pushState(null, '', '#' + card.id);
-      card.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      card.classList.add('page-card-target');
-      window.setTimeout(() => card.classList.remove('page-card-target'), 1600);
+      const download = target.closest('.download-residual');
+      if (download) {
+        const frame = download.closest('.residual-child').querySelector('iframe');
+        const url = URL.createObjectURL(new Blob([frame.srcdoc], { type: 'text/html' }));
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = 'instance-' + download.dataset.instance + '-residual.html';
+        link.click();
+        window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+        return;
+      }
     });
   })();
   </script>`;
 }
+function reportNavigationScript() {
+    return `<script>
+  (() => {
+    const toc = document.querySelector('.report-toc');
+    const nav = toc.querySelector('nav');
+    const entries = [...nav.querySelectorAll('[data-report-target]')].map((link) => ({
+      link,
+      item: link.closest('li'),
+      target: document.getElementById(link.dataset.reportTarget),
+    })).filter((entry) => entry.target);
+    const narrow = window.matchMedia('(max-width: 1000px)');
+    const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+    // History entries identify report anchors; an old pixel offset can now fall in another page.
+    history.scrollRestoration = 'manual';
+    let visibleEntries = entries;
+    let activeEntry;
+    let navigationEntry;
+    let navigationPosition;
+    let scheduled = false;
+    const updateActive = () => {
+      scheduled = false;
+      if (navigationPosition !== undefined && navigationPosition !== window.scrollY) {
+        navigationEntry = undefined;
+        navigationPosition = undefined;
+      }
+      const offset = narrow.matches ? 88 : 40;
+      let current = visibleEntries[0];
+      for (const entry of visibleEntries) {
+        if (entry.target.getBoundingClientRect().top <= offset) current = entry;
+      }
+      if (window.scrollY > 0 && window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 2) {
+        // Near the footer, multiple anchors can share the same maximum scroll position.
+        const top = navigationEntry?.target.getBoundingClientRect().top;
+        if (top !== undefined && top >= 0 && top < window.innerHeight) {
+          current = navigationEntry;
+          navigationPosition = window.scrollY;
+        } else {
+          current = visibleEntries[visibleEntries.length - 1];
+        }
+      } else if (navigationEntry && Math.abs(navigationEntry.target.getBoundingClientRect().top -
+        parseFloat(getComputedStyle(navigationEntry.target).scrollMarginTop)) < 1) {
+        navigationEntry = undefined;
+      }
+      if (!current || current === activeEntry) return;
+      if (activeEntry) activeEntry.link.removeAttribute('aria-current');
+      activeEntry = current;
+      current.link.setAttribute('aria-current', 'location');
+      if (toc.open) {
+        const bounds = nav.getBoundingClientRect();
+        const item = current.link.getBoundingClientRect();
+        if (item.top < bounds.top) nav.scrollTop += item.top - bounds.top;
+        else if (item.bottom > bounds.bottom) nav.scrollTop += item.bottom - bounds.bottom;
+      }
+    };
+    const schedule = () => {
+      if (scheduled) return;
+      scheduled = true;
+      requestAnimationFrame(updateActive);
+    };
+    const sync = () => {
+      navigationEntry = undefined;
+      navigationPosition = undefined;
+      visibleEntries = entries.filter((entry) => {
+        const visible = !entry.target.classList.contains('filtered-out');
+        entry.item.hidden = !visible;
+        return visible;
+      });
+      schedule();
+    };
+    const navigate = (id, behavior, push = false) => {
+      const target = document.getElementById(id);
+      const owner = target?.closest('.page-card') || target;
+      const entry = visibleEntries.find((item) => item.target === owner);
+      if (!entry) return;
+      if (push && location.hash !== '#' + id) history.pushState(null, '', '#' + id);
+      navigationEntry = entry;
+      navigationPosition = undefined;
+      for (let parent = target; parent; parent = parent.parentElement) {
+        if (parent instanceof HTMLDetailsElement) parent.open = true;
+      }
+      if (narrow.matches) toc.open = false;
+      target.tabIndex = -1;
+      target.focus({ preventScroll: true });
+      requestAnimationFrame(() => {
+        target.scrollIntoView({ behavior, block: 'start' });
+        schedule();
+      });
+    };
+    const follow = (id) => navigate(id, reducedMotion.matches ? 'instant' : 'smooth', true);
+    document.addEventListener('report-navigate', (event) => follow(event.detail));
+    document.addEventListener('click', (event) => {
+      if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      const link = event.target instanceof Element && event.target.closest('a[data-report-target], a.residual-link, a.page-instance-link');
+      if (!link) return;
+      event.preventDefault();
+      follow(link.hash.slice(1));
+      if (link.classList.contains('page-instance-link')) {
+        const card = document.getElementById(link.hash.slice(1));
+        card?.classList.add('page-card-target');
+        window.setTimeout(() => card?.classList.remove('page-card-target'), 1600);
+      }
+    });
+    const navigateHash = () => {
+      let id;
+      try { id = decodeURIComponent(location.hash.slice(1)); } catch { return; }
+      navigate(id, 'instant');
+    };
+    const resize = () => {
+      toc.open = !narrow.matches;
+      schedule();
+    };
+    narrow.addEventListener('change', resize);
+    window.addEventListener('scroll', schedule, { passive: true });
+    window.addEventListener('resize', schedule);
+    window.addEventListener('hashchange', navigateHash);
+    document.addEventListener('toggle', schedule, true);
+    document.addEventListener('report-filter-change', sync);
+    new ResizeObserver(schedule).observe(document.querySelector('main'));
+    resize();
+    sync();
+    navigateHash();
+  })();
+  </script>`;
+}
 function summaryConclusionCopy(result) {
-    if (result.issues.length > 0) {
-        return {
-            zh: result.summary.conclusion,
-            en: 'Rule-defined memory issues were detected. Review the highlighted findings and page-level evidence below.',
-        };
-    }
     return {
         zh: result.summary.conclusion,
-        en: 'No high- or medium-confidence memory issue was detected by the current rules.',
+        en: `${result.summary.issueCount} memory issue(s); ${result.summary.confirmedLeakPageCount} page(s) with leaks, ${result.summary.suspectedPageCount} requiring verification, and ${result.summary.incompletePageCount} with incomplete analysis or insufficient evidence.`,
     };
 }
-function generateMemoryAnalysisReport(result, outputPath) {
+function renderSourceBindings(result, files) {
+    const title = `<h3 id="source-origins">${localized(SNAPSHOT_SUBSECTIONS['source-origins'])}</h3>`;
+    const sources = result.frontendSources;
+    if (!sources)
+        return `${title}<p class="empty">${localized({
+            zh: '未提供源码绑定资料；仍可浏览堆快照。',
+            en: 'No source binding data was supplied; heap snapshots remain available.',
+        })}</p>`;
+    const artifacts = sources.artifacts ?? [];
+    const projects = sources.projects ?? [];
+    const code = (text) => `<code>${escapeHtml(text || '-')}</code>`;
+    const artifactLink = (file, sha) => (0, source_navigation_1.sourceAnchor)(file && sha && (0, source_navigation_1.sourceAt)(files.target(file, sha), 1, undefined), code(file));
+    const key = (candidate) => JSON.stringify([candidate.projectId, candidate.script]);
+    const selectedUses = new Map();
+    const candidateUses = new Set();
+    for (const snapshot of result.snapshots) {
+        const locations = sources.snapshots[snapshot.snapshotId]?.locations;
+        for (const binding of Object.values(locations?.bindings ?? {})) {
+            for (const candidate of binding.candidates)
+                candidateUses.add(key(candidate));
+            if (binding.selected) {
+                const selected = key(binding.selected);
+                const use = selectedUses.get(selected) ?? {
+                    scripts: 0,
+                    snapshots: new Set(),
+                    instances: new Set(),
+                };
+                ++use.scripts;
+                use.snapshots.add(snapshot.snapshotId);
+                if (!snapshot.identityError && snapshot.instanceId !== undefined && snapshot.instanceId >= 0) {
+                    use.instances.add(snapshot.instanceId);
+                }
+                selectedUses.set(selected, use);
+            }
+        }
+    }
+    const origin = (project) => project
+        ? `${code(project.id)} · ${localized(project.lynx ? { zh: 'Lynx 公共脚本', en: 'Lynx runtime' } : { zh: '业务工程', en: 'Application project' })}
+      <br>${localized(project.origin?.kind === 'git' ? { zh: 'Git 仓库', en: 'Git repository' } : { zh: '本地工程', en: 'Local project' })}
+      ${project.origin?.url ? `<br>${(0, source_navigation_1.sourceAnchor)(project.origin.url, code(project.origin.url))}` : ''}
+      ${project.root ? `<br>${code(project.root)}` : ''}
+      ${project.origin?.ref ? `<br>ref: ${code(project.origin.ref)}` : ''}
+      ${project.commit ? `<br>commit: ${code(project.commit)}` : ''}
+      ${project.artifactOrigin
+            ? `<br>${localized({ zh: '独立产物来源', en: 'Separate artifact origin' })}: ${code(project.artifactOrigin.kind)} ${(0, source_navigation_1.sourceAnchor)(project.artifactOrigin.locator, code(project.artifactOrigin.locator))}
+      ${project.artifactOrigin.ref ? `<br>artifact ref: ${code(project.artifactOrigin.ref)}` : ''}
+      ${project.artifactOrigin.commit ? `<br>artifact commit: ${code(project.artifactOrigin.commit)}` : ''}`
+            : ''}
+      ${project.lynx ? `<br>${escapeHtml(project.lynx.platform)} · ${escapeHtml(project.lynx.selection.kind)} ${code(project.lynx.selection.requested)}` : ''}`
+        : '-';
+    const inventoryRows = artifacts.map((artifact) => {
+        const use = selectedUses.get(key(artifact));
+        const status = use
+            ? {
+                zh: `已在 ${use.snapshots.size} 份快照中绑定 ${use.scripts} 个脚本 ID`,
+                en: `Bound ${use.scripts} script ID${use.scripts === 1 ? '' : 's'} across ${use.snapshots.size} snapshot${use.snapshots.size === 1 ? '' : 's'}`,
+            }
+            : candidateUses.has(key(artifact))
+                ? { zh: '候选，未绑定', en: 'Candidate, not bound' }
+                : { zh: '已提供，未引用', en: 'Supplied, not referenced' };
+        const instanceIds = use && [...use.instances].sort((a, b) => a - b).join(', ');
+        const instances = use
+            ? `<br>${localized({
+                zh: `绑定快照的 instance_id（${use.instances.size} 个）`,
+                en: `Bound snapshots' instance_id (${use.instances.size})`,
+            })}: ${code(instanceIds || undefined)}`
+            : '';
+        return `<tr data-source-artifact class="${use ? 'source-bound' : 'source-unbound'}">
+      <td>${origin(projects.find((project) => project.id === artifact.projectId))}</td>
+      <td>JS: ${artifactLink(artifact.script, artifact.scriptSha256)}<br>${artifact.inlineMap ? localized({ zh: '内联 sourcemap', en: 'Inline sourcemap' }) : 'Map'}: ${artifactLink(artifact.map, artifact.mapSha256)}</td>
+      <td>${localized(artifact.map
+            ? { zh: 'JS / map 已准备', en: 'JS / map prepared' }
+            : { zh: '仅生成 JS；未提供 sourcemap', en: 'Generated JS only; no sourcemap supplied' })}<br>${localized({
+            zh: `${artifact.sourceFileCount} 个已校验原始文件`,
+            en: `${artifact.sourceFileCount} validated original files`,
+        })}<br><span class="source-binding-status">${localized(status)}</span>${instances}</td>
+      <td>${artifact.mapFromResVersion ? localized({ zh: `复用 res_version ${artifact.mapFromResVersion} 的 SourceMap`, en: `SourceMap reused from res_version ${artifact.mapFromResVersion}` }) : ''}<details><summary>SHA-256</summary>JS: ${code(artifact.scriptSha256)}<br>Map: ${code(artifact.mapSha256)}</details></td></tr>`;
+    });
+    for (const project of projects.filter((project) => !artifacts.some((artifact) => artifact.projectId === project.id))) {
+        inventoryRows.push(`<tr data-source-project class="source-unbound"><td>${origin(project)}</td><td>-</td><td>${localized(project.abandoned
+            ? { zh: '已跳过（用户同意）', en: 'Skipped with user agreement' }
+            : { zh: '产物清单未保存', en: 'Artifact inventory not saved' })}</td><td>${escapeHtml(project.abandoned?.reason ?? '-')}</td></tr>`);
+    }
+    const table = (id, headers, rows) => `<div class="report-table-wrap"><table class="source-table" id="${id}">
+    <thead><tr>${headers.map((header) => `<th>${localized(header)}</th>`).join('')}</tr></thead>
+    <tbody>${rows.join('')}</tbody></table></div>`;
+    return `${title}
+    <p class="muted">${localized({
+        zh: '下表列出已提供的源码产物及绑定状态。准备记录不代表当前文件仍在本机；函数偏移匹配不等于捕获脚本的完整哈希校验，也不改变泄漏结论。',
+        en: 'Supplied source artifacts and binding status are listed below. Preparation records do not imply files still exist locally; function offset alignment is not a full captured-script hash check and does not change leak conclusions.',
+    })}</p>
+    ${!sources.artifacts ? `<p class="notice">${localized({ zh: '旧分析数据未保存完整产物清单，以下仅展示已保存的来源。', en: 'Legacy analysis data has no complete artifact inventory; only saved provenance is shown.' })}</p>` : ''}
+    ${inventoryRows.length
+        ? table('source-inventory', [
+            { zh: '工程 / 来源 / 版本', en: 'Project / origin / revision' },
+            { zh: '生成 JS / sourcemap', en: 'Generated JS / sourcemap' },
+            { zh: '准备与使用状态', en: 'Preparation and use' },
+            { zh: '哈希 / 原因', en: 'Hashes / reason' },
+        ], inventoryRows)
+        : `<p class="empty">${localized({ zh: '没有已准备的源码产物。', en: 'No prepared source artifacts.' })}</p>`}
+    ${sources.warnings.length ? `<ul class="notice warning">${sources.warnings.map((warning) => `<li>${escapeHtml(warning)}</li>`).join('')}</ul>` : ''}`;
+}
+function analysisRunLine(run) {
+    const missing = localized({ zh: '未记录', en: 'Not recorded' }), pending = localized({ zh: '待定稿', en: 'Pending finalization' });
+    const start = run?.startedAt && Date.parse(run.startedAt), end = run?.completedAt && Date.parse(run.completedAt);
+    let elapsed = run && !run.completedAt ? pending : missing;
+    if (typeof start === 'number' && typeof end === 'number' && Number.isFinite(end - start) && end >= start) {
+        const seconds = Math.floor((end - start) / 1000), min = Math.floor(seconds / 60), sec = seconds % 60;
+        elapsed = localized({ zh: `${min} 分 ${sec} 秒`, en: `${min} min ${sec} s` });
+    }
+    const time = run?.startedAt && typeof start === 'number' && Number.isFinite(start)
+        ? `<time datetime="${escapeHtml(run.startedAt)}">${escapeHtml(run.startedAt
+            .replace('T', ' ')
+            .replace(/\.\d+(?=Z|[+-])/, '')
+            .replace(/(Z|[+-]\d\d:\d\d)$/, (zone) => (zone === 'Z' ? ' UTC' : ` UTC${zone}`)))}</time>`
+        : missing;
+    return `<div class="subtitle analysis-run">${localized({ zh: '分析开始', en: 'Analysis started' })}：${time} · ${localized({ zh: '分析耗时', en: 'Elapsed time' })}：${elapsed} · ${localized({ zh: '分析模型', en: 'Analysis model' })}：${run?.model ? escapeHtml(run.model) : run && !run.completedAt ? pending : missing}</div>`;
+}
+function renderStepTimings(run) {
+    const steps = run?.steps ?? [];
+    const duration = (ms) => {
+        if (ms < 1000)
+            return `${ms} ms`;
+        const min = Math.floor(ms / 60000), seconds = ((ms % 60000) / 1000).toFixed(3);
+        return `${min ? `${min}m ` : ''}${seconds}s`;
+    };
+    const status = { ok: 'OK', failed: 'FAIL', skipped: 'SKIP', unfinished: 'OPEN' };
+    const time = (t) => escapeHtml(t.replace('T', ' ').replace(/(?:Z|[+-]\d\d:\d\d)$/, ''));
+    let cursor = Date.parse(run?.startedAt ?? ''), covered = 0;
+    const end = Date.parse(run?.completedAt ?? '');
+    const log = steps
+        .map((s) => {
+        const a = Date.parse(s.startedAt), b = Date.parse(s.endedAt ?? '');
+        // The wall time occupied by overlapping intervals is counted once.
+        if (Number.isFinite(b) && Number.isFinite(end) && b >= a) {
+            const stop = Math.min(end, b);
+            covered += Math.max(0, stop - Math.max(cursor, a));
+            cursor = Math.max(cursor, stop);
+        }
+        const elapsed = b >= a ? duration(b - a) : '—';
+        return `<div class="timing-entry" data-status="${escapeHtml(s.status)}"><time datetime="${escapeHtml(s.startedAt)}" title="${escapeHtml(s.startedAt)}">${time(s.startedAt)}</time> <b>${escapeHtml(status[s.status])}</b> <span title="${escapeHtml(s.endedAt ?? '')}">${escapeHtml(elapsed)}</span> <span>${escapeHtml(s.label)}</span></div>`;
+    })
+        .join('');
+    const total = end - Date.parse(run?.startedAt ?? '');
+    const coverage = steps.length && total >= 0
+        ? localized({
+            zh: `已记录时段 ${duration(covered)}；未覆盖 ${duration(Math.max(0, total - covered))}。并行和嵌套步骤只计一次。`,
+            en: `Recorded wall time ${duration(covered)}; unaccounted ${duration(Math.max(0, total - covered))}. Overlapping steps count once.`,
+        })
+        : '';
+    return `<details id="step-timings"><summary><h2>${localized(REPORT_SECTIONS['step-timings'])}</h2></summary>${steps.length
+        ? `${coverage ? `<p>${coverage}</p>` : ''}<div class="timing-log" role="region" aria-label="步骤日志 / Step log">
+      <div class="timing-entry timing-head"><span>${localized({ zh: '开始时间', en: 'Started' })}</span><span>${localized({ zh: '状态', en: 'Status' })}</span><span>${localized({ zh: '耗时', en: 'Duration' })}</span><span>${localized({ zh: '步骤', en: 'Step' })}</span></div>${log}</div>`
+        : `<p class="empty">${localized({ zh: '未记录步骤耗时。', en: 'No step timings were recorded.' })}</p>`}</details>`;
+}
+function generateMemoryAnalysisReport(result, outputPath, snapshots, contentReady) {
     const charts = [
-        ...result.pages.flatMap((page) => [page.analysis.memoryChart, page.analysis.componentChart, ...page.analysis.trendCharts].filter((chart) => chart !== undefined)),
-        ...result.sharedBtsHeapCharts,
+        ...result.pages.flatMap((page) => [
+            page.analysis.memoryChart,
+            page.analysis.componentChart,
+            page.analysis.graphicMemoryChart,
+            page.analysis.canvasResourceChart,
+            ...page.analysis.trendCharts,
+        ].filter((chart) => chart !== undefined)),
+        ...result.sharedBtsSlotCharts,
+        ...globalGraphicGroups(result).flatMap((group) => [group.memoryChart, group.countChart]),
     ];
     const warningHtml = result.warnings.length === 0
         ? `<div class="notice success">${localized({
-            zh: 'Trace 数据完整，未发现前置分析限制。',
-            en: 'Trace data is complete; no pre-analysis limitation was found.',
+            zh: '未发现基础指标分析的前置限制；对象证据覆盖见各页面 residual 分析。',
+            en: 'No prerequisite limitation for base metrics was detected; see each residual analysis for object coverage.',
         })}</div>`
         : result.warnings.map((warning) => `<div class="notice warning">${localized(knownCopy(warning))}</div>`).join('');
     const issuesHtml = result.issues.length === 0
@@ -4416,23 +9317,56 @@ function generateMemoryAnalysisReport(result, outputPath) {
             en: 'No rule-defined high- or medium-confidence issue was found.',
         })}</div>`
         : result.issues.map((issue) => renderIssue(issue, result)).join('');
-    const pagesHtml = [...result.pages]
-        .sort((a, b) => a.realCreateTsMs - b.realCreateTsMs)
-        .map((page) => renderPage(page, result))
+    const sortedPages = [...result.pages].sort((a, b) => a.realCreateTsMs - b.realCreateTsMs);
+    const residualByInstance = new Map(result.residualAnalyses.map((analysis) => [analysis.instanceId, analysis]));
+    const gecko = renderGeckoResults(sortedPages, result.sourcePreparation?.gecko?.resources, result.artifacts?.geckoDownloads);
+    const files = (0, report_source_files_1.reportSourceFiles)(path.dirname(path.resolve(outputPath)), result.frontendSources?.projects, result.artifacts && (result.artifacts.sourceLinks ??= {}));
+    const pagesHtml = sortedPages
+        .map((page) => renderPage(page, result, renderPageGeckoResult(gecko.get(page)), residualByInstance.get(page.instanceId), files))
         .join('');
-    const html = `<!doctype html>
+    const viewerUrl = (0, trace_url_1.traceViewerUrl)(result.artifacts?.trace.sourceUrl);
+    const header = `<!doctype html>
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Lynx 内存分析报告</title>
   <style>
-    :root { color-scheme: light; --ink:#162033; --muted:#64748b; --line:#dbe3ee; --panel:#fff; --bg:#f4f7fb; --accent:#2457d6; --danger:#b42318; }
+    ${syntaxStyles}
+    ${source_navigation_1.sourceLinkStyles}
+    ${representative_cuts_1.cutStyles}
+    :root { scrollbar-gutter:stable; color-scheme: light; --ink:#162033; --muted:#64748b; --line:#dbe3ee; --panel:#fff; --bg:#f4f7fb; --accent:#2457d6; --danger:#b42318; }
+    html:not([lang="en"]) .finding-copy[lang="en"], html[lang="en"] .finding-copy[lang="zh"] { display:none; }
     * { box-sizing: border-box; }
     body { margin:0; background:var(--bg); color:var(--ink); font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; }
-    main { max-width:1240px; margin:0 auto; padding:40px 24px 80px; }
+    .report-layout { display:grid; grid-template-columns:240px minmax(0,1fr); gap:32px; max-width:1520px; margin:0 auto; padding:40px 24px 80px; }
+    main { min-width:0; }
+    main > section[id], #snapshots > h3[id], .page-card, .residual-card { scroll-margin-top:24px; }
+    .report-sidebar { position:sticky; top:24px; align-self:start; min-width:0; }
+    .report-toc { border:1px solid var(--line); border-radius:12px; background:var(--panel); overflow:hidden; }
+    .report-toc > summary { padding:12px 16px; font-weight:700; cursor:pointer; }
+    .report-toc nav { max-height:calc(100vh - 112px); overflow-y:auto; overscroll-behavior:contain; padding:0 8px 12px; }
+    .report-toc ul { list-style:none; margin:0; padding:0; }
+    .report-toc ul ul { margin:2px 0 6px 14px; padding-left:8px; border-left:1px solid var(--line); }
+    .report-toc a { display:block; padding:8px 10px; border-radius:7px; color:var(--muted); text-decoration:none; font-size:13px; line-height:1.5; overflow-wrap:anywhere; }
+    .report-toc a:hover { background:#f1f5f9; color:var(--ink); }
+    .report-toc a[aria-current="location"] { color:var(--accent); background:#eaf0ff; font-weight:650; }
+    .report-toc a:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
+    .toc-confirmed { width:14px; height:14px; vertical-align:-2px; margin-left:6px; color:var(--danger); }
     h1 { margin:0 0 6px; font-size:30px; letter-spacing:-.02em; }
     h2 { margin:36px 0 16px; font-size:22px; }
+    #step-timings { margin:36px 0 16px; scroll-margin-top:24px; }
+    #step-timings > summary { cursor:pointer; }
+    #step-timings > summary h2 { display:inline; margin:0; }
+    .timing-log { background:#17212e; color:#e4edf6; padding:12px 16px; border-radius:8px; overflow-x:auto;
+      font:13px/1.7 ui-monospace,SFMono-Regular,Consolas,monospace; font-variant-numeric:tabular-nums; }
+    .timing-entry { display:grid; grid-template-columns:24ch 5ch 13ch minmax(22ch,1fr); gap:1ch; min-width:68ch; }
+    .timing-head { color:#afc2d8; border-bottom:1px solid #526170; margin-bottom:6px; }
+    .timing-entry b { color:#a8d8b7; }
+    .timing-entry[data-status="failed"] b { color:#ffb1a8; }
+    .timing-entry[data-status="unfinished"] b { color:#f1d28a; }
+    .timing-entry[data-status="skipped"] b { color:#afc2d8; }
+    .timing-entry span:last-child { overflow-wrap:anywhere; }
     h3 { margin:24px 0 10px; font-size:17px; }
     h4 { margin:0 0 8px; font-size:14px; }
     .header-top { display:flex; align-items:center; justify-content:space-between; gap:20px; }
@@ -4460,7 +9394,11 @@ function generateMemoryAnalysisReport(result, outputPath) {
     .issue-title { color:var(--danger); font-weight:700; font-size:15px; }
     .issue p { margin:5px 0; }
     .badge { display:inline-block; border-radius:999px; padding:2px 8px; font-size:11px; font-weight:700; vertical-align:middle; }
-    .confidence.high { background:#fee2e2; color:#991b1b; }
+    .confirmed-status { color:var(--danger); }
+    .badge.leak, .badge.metadata-missing, .badge.gecko-failed { background:#fee2e2; color:var(--danger); }
+    .badge.observation { background:#dcfce7; color:#166534; }
+    .badge.non-leak, .badge.metadata-conflict, .badge.gecko-partial { background:#fef3c7; color:#92400e; }
+    .confidence.high { background:#dbeafe; color:#1d4ed8; }
     .confidence.medium { background:#fef3c7; color:#92400e; }
     .confidence.low { background:#e2e8f0; color:#475569; }
     .selected { background:#dbeafe; color:#1d4ed8; margin-left:7px; }
@@ -4477,13 +9415,17 @@ function generateMemoryAnalysisReport(result, outputPath) {
     th,td { border-bottom:1px solid var(--line); padding:9px 10px; text-align:left; vertical-align:top; }
     th { color:#475569; font-weight:600; background:#f8fafc; }
     .basic-info th { width:190px; }
+    .url-cell { max-width:420px; overflow-wrap:anywhere; word-break:break-word; }
     .analysis-item { margin:16px 0; border:1px solid var(--line); border-radius:9px; padding:14px; }
-    .analysis-item strong { font-size:20px; }
+    .analysis-item strong, .analysis-item .retention-section-title { font-size:20px; }
+    .retention-section-title { display:inline; margin:0; }
     .analysis-item p { margin:4px 0; color:var(--muted); }
     .analysis-item.analysis-issue { border-color:#f2a69e; border-left:5px solid var(--danger); background:#fff8f6; }
     .issue-row td { background:#fff7ed; }
     .notes { color:var(--muted); }
     .chart-card { margin:18px 0; border:1px solid var(--line); border-radius:10px; padding:14px; overflow:hidden; }
+    .chart-card summary { font-weight:650; cursor:pointer; }
+    .chart-note { color:var(--muted); font-size:12px; line-height:1.6; }
     .shared-bts-card { margin:18px 0; border:1px solid var(--line); border-radius:10px; background:var(--panel); overflow:hidden; }
     .shared-bts-card > summary { padding:14px 16px; cursor:pointer; font-weight:700; }
     .shared-bts-card[open] > summary { border-bottom:1px solid var(--line); }
@@ -4492,6 +9434,7 @@ function generateMemoryAnalysisReport(result, outputPath) {
     .shared-bts-analysis-grid .analysis-item { margin:0; }
     .chart { position:relative; width:100%; min-height:320px; overflow-x:auto; }
     .chart canvas { display:block; }
+    .chart-hover-overlay { position:absolute; z-index:1; left:0; top:0; pointer-events:none; }
     .chart-legend { display:flex; flex-wrap:wrap; gap:7px; padding:8px 4px 2px 72px; }
     .chart-legend-item { display:inline-flex; align-items:center; gap:7px; border:1px solid var(--line); border-radius:999px; padding:4px 9px; color:#334155; background:#fff; cursor:pointer; font-size:12px; }
     .chart-legend-item:hover { border-color:#94a3b8; background:#f8fafc; }
@@ -4500,17 +9443,75 @@ function generateMemoryAnalysisReport(result, outputPath) {
     .chart-legend-item.hidden span { text-decoration:line-through; }
     .chart-event-legend-item { display:inline-flex; align-items:center; gap:7px; padding:4px 3px; color:#475569; font-size:12px; }
     .chart-event-legend-item i { width:10px; height:10px; border-radius:4px; }
-    .chart-tooltip { display:none; position:absolute; z-index:2; min-width:220px; max-width:300px; padding:10px 12px; background:rgba(15,23,42,.94); color:#fff; border-radius:7px; pointer-events:none; font-size:12px; }
-    .chart-tooltip.event-tooltip { min-width:440px; max-width:600px; }
+    .chart-tooltip { display:none; position:absolute; z-index:2; width:max-content; max-width:none; padding:6px; background:rgba(0,0,0,.8); color:#fff; border-radius:6px; pointer-events:none; font-size:12px; line-height:1.3; white-space:nowrap; }
+    .chart-tooltip.event-tooltip { width:auto; min-width:440px; max-width:600px; padding:10px 12px; background:rgba(15,23,42,.94); white-space:normal; }
     .chart-tooltip div { margin-top:3px; }
     .chart-tooltip i { display:inline-block; width:9px; height:9px; margin-right:7px; border-radius:50%; }
     .chart-tooltip .tooltip-url { overflow-wrap:anywhere; word-break:break-word; }
     .mono { font:12px ui-monospace,SFMono-Regular,Menlo,monospace; word-break:break-all; }
     footer { margin-top:40px; color:var(--muted); text-align:center; }
-    @media (max-width:800px) { .summary-grid,.shared-bts-analysis-grid { grid-template-columns:repeat(1,minmax(0,1fr)); } .header-top { align-items:flex-start; } main { padding:24px 12px 50px; } }
+    .pf-memory-report-frame { position:fixed; inset:0; width:100%; height:100%; border:0; z-index:10000; background:transparent; }
+    .residual-table-wrap, .report-table-wrap { overflow-x:auto; }
+    .page-resource-table { table-layout:fixed; min-width:760px; }
+    .page-resource-table th, .page-resource-table td { overflow-wrap:anywhere; vertical-align:top; }
+    .page-resource-table th:first-child { width:84px; padding-inline:6px; }
+    .page-resource-table thead th:nth-child(n+2):nth-child(-n+5) { width:14%; }
+    .page-metadata-value { overflow-wrap:anywhere; white-space:normal; }
+    .gecko-result + .gecko-result { margin-top:8px; }
+    .gecko-error { margin-top:4px; white-space:pre-wrap; overflow-wrap:anywhere; }
+    .gecko-artifacts { margin:4px 0 0; padding-left:1.2em; }
+    .gecko-size { color:var(--muted); white-space:nowrap; }
+    .gecko-map-failures { list-style:none; margin:6px 0 0; padding:0; }
+    .gecko-map-failure { margin-top:4px; padding:5px 8px; border-radius:8px; background:#fff7ed; overflow-wrap:anywhere; }
+    .source-table { table-layout:fixed; min-width:760px; }
+    .source-table th, .source-table td { overflow-wrap:anywhere; vertical-align:top; }
+    .source-table code { white-space:normal; font-size:12px; }
+    .source-table .source-bound .source-binding-status { color:#15803d; font-weight:600; }
+    .source-table .source-unbound { color:var(--muted); }
+    .source-table .source-unbound :not(a) { color:inherit; }
+    #source-inventory th:nth-child(1) { width:30%; }
+    #source-inventory th:nth-child(2) { width:35%; }
+    #source-inventory th:nth-child(4) { width:13%; }
+    .cache-breakdown { margin:12px 0; }
+    .cache-breakdown table { width:100%; table-layout:fixed; }
+    .cache-breakdown th:nth-child(1) { width:23%; }
+    .cache-breakdown th:nth-child(2) { width:14%; }
+    .cache-breakdown th:nth-child(4) { width:20%; }
+    .cache-breakdown td { overflow-wrap:anywhere; vertical-align:top; }
+    .cache-breakdown td:first-child .badge { margin-left:4px; white-space:nowrap; }
+    /* Same string color as snapshot_viewer.scss in the report's light theme. */
+    .allocation-string { color:var(--pf-color-success, rgb(0, 128, 0)); white-space:pre-wrap; }
+    .allocation-string, .cache-path { font-size:12px; }
+    .cache-path { color:var(--text-secondary); margin:4px 0 8px; }
+    .residual-card td { overflow-wrap:anywhere; }
+    .residual-child > summary { cursor:pointer; padding:16px 0; font-weight:650; }
+    .retention-proof { margin:12px 0; overflow-wrap:anywhere; }
+    .reference-origin { margin:12px 0; overflow-wrap:anywhere; }
+    .reference-origin [data-origin-role] { margin:10px 0; border-inline-start:2px solid #cbd5e1; padding-inline-start:12px; }
+    .reference-origin h6 { margin:0; font-size:inherit; }
+    .reference-origin p,.reference-origin .origin-source { margin:5px 0; }
+    .retention-proof ol { padding-inline-start:1.7em; }
+    .retention-proof li { margin-bottom:14px; padding-inline-start:4px; }
+    .retention-proof li p { margin:4px 0; font-weight:600; }
+    .proof-source { margin-top:6px; }
+    .retention-branch > summary { cursor:pointer; font-weight:600; margin:8px 0; }
+    .origin-source > summary,.proof-source > summary { cursor:pointer; }
+    :is(.proof-source,.origin-source) > pre { white-space:pre-wrap; overflow-wrap:anywhere; background:#f5f7fa; padding:8px; margin:3px 0; }
+    :is(.proof-source,.origin-source) > pre > mark { background:#fff1b8; color:#2e2819; font-weight:600; }
+    .residual-child iframe { width:100%; height:850px; border:1px solid #e2e8f0; margin-top:12px; }
+    @media (max-width:1000px) {
+      .report-layout { grid-template-columns:minmax(0,1fr); gap:20px; padding:16px 16px 50px; }
+      .report-sidebar { top:12px; z-index:10; }
+      .report-toc { box-shadow:0 4px 16px rgba(33,54,91,.08); }
+      .report-toc nav { max-height:50vh; }
+      main > section[id], #step-timings, #snapshots > h3[id], .page-card, .residual-card { scroll-margin-top:76px; }
+    }
+    @media (max-width:800px) { .summary-grid,.shared-bts-analysis-grid { grid-template-columns:repeat(1,minmax(0,1fr)); } .header-top { align-items:flex-start; } }
   </style>
 </head>
-<body><main>
+<body><div class="report-layout">
+${renderReportNavigation(sortedPages, residualByInstance, globalGraphicGroups(result).length > 0)}
+<main>
   <header>
     <div class="header-top">
       <h1>${localized({ zh: 'Lynx 内存分析', en: 'Lynx Memory Analysis' })}</h1>
@@ -4518,11 +9519,11 @@ function generateMemoryAnalysisReport(result, outputPath) {
         <button type="button" data-language="zh" class="active">中文</button>
         <button type="button" data-language="en">English</button>
       </div>
-    </div>
-    <div class="subtitle">Trace ${escapeHtml(formatTimestamp(result.trace.startTsMs, result.trace.startTsMs))} –
+    </div>`;
+    const body = `<div class="subtitle">Trace ${escapeHtml(formatTimestamp(result.trace.startTsMs, result.trace.startTsMs))} –
       ${escapeHtml(formatTimestamp(result.trace.endTsMs, result.trace.startTsMs))} ·
-      ${localized({ zh: '内存采集', en: 'Memory trace' })} ${localized(result.trace.memoryTraceEnabled ? { zh: '已开启', en: 'Enabled' } : { zh: '未开启', en: 'Disabled' })} ·
-      ${localized({ zh: '强制 GC', en: 'Force GC' })} ${localized(result.trace.forceGc ? { zh: '已开启', en: 'Enabled' } : { zh: '未开启', en: 'Disabled' })}</div>
+      ${localized({ zh: '内存采集', en: 'Memory trace' })} ${localized(result.trace.memoryTraceEnabled ? { zh: '已开启', en: 'Enabled' } : { zh: '未开启', en: 'Disabled' })}</div>
+    ${result.artifacts ? `<p>${viewerUrl ? `<a href="${escapeHtml(viewerUrl)}" target="_blank" rel="noopener noreferrer">${localized({ zh: '查看 Trace', en: 'View Trace' })}</a> · ` : ''}<a href="#snapshots" data-snapshot-viewer>${localized({ zh: '浏览 Trace 快照', en: 'Browse trace snapshots' })}</a> · <a href="${escapeHtml(result.artifacts.trace.file)}" download>${localized({ zh: '下载原始 Trace', en: 'Download source trace' })}</a></p>` : ''}
   </header>
   <div class="summary-grid">
     <div class="metric"><strong>${result.summary.pageCount}</strong>${localized({ zh: '页面实例', en: 'Page instances' })}</div>
@@ -4530,37 +9531,3333 @@ function generateMemoryAnalysisReport(result, outputPath) {
     <div class="metric"><strong>${result.summary.vmCount}</strong>${localized({ zh: '虚拟机', en: 'Virtual machines' })}</div>
     <div class="metric"><strong>${result.summary.snapshotCount}</strong>${localized({ zh: '堆快照', en: 'Heap snapshots' })}</div>
     <div class="metric"><strong data-filter-issue-count>${result.summary.issueCount}</strong><span>Issue</span></div>
+    <div class="metric"><strong data-residual-count="confirmed">${result.summary.confirmedLeakPageCount}</strong>${localized({ zh: '泄漏页面', en: 'Leak pages' })}</div>
+    <div class="metric"><strong data-residual-count="suspected">${result.summary.suspectedPageCount}</strong>${localized({ zh: '待核实页面', en: 'Pages to verify' })}</div>
+    <div class="metric"><strong data-residual-count="incomplete">${result.summary.incompletePageCount}</strong>${localized({ zh: '未完成 / 证据不足', en: 'Incomplete / insufficient evidence' })}</div>
   </div>
-  <section><h2>${localized({ zh: '前置说明', en: 'Notes before analysis' })}</h2>${warningHtml}</section>
+  <section id="analysis-notes"><h2>${localized(REPORT_SECTIONS['analysis-notes'])}</h2>${warningHtml}</section>
   ${renderReportFilter(result)}
-  <section class="page-analysis-section"><h2>${localized({ zh: '页面实例分析', en: 'Page instance analysis' })}</h2>${pagesHtml ||
+  <section id="page-analysis" class="page-analysis-section"><h2>${localized(REPORT_SECTIONS['page-analysis'])}</h2>${pagesHtml ||
         `<p class="empty">${localized({ zh: '没有找到 Lynx 页面实例。', en: 'No Lynx page instance was found.' })}</p>`}<p class="empty filter-empty" data-filter-empty="pages">${localized({
         zh: '当前过滤条件下没有页面实例分析结果。',
         en: 'No page instance analysis matches the current filter.',
     })}</p></section>
-  ${renderFurtherAnalysis(result)}
-  <section class="conclusion-section"><h2>${localized({ zh: '结论', en: 'Conclusion' })}</h2><div data-filter-conclusion class="notice ${result.issues.length ? 'warning' : 'success'}">${localized(summaryConclusionCopy(result))}</div>${issuesHtml}</section>
-  <footer>${localized({
+  ${renderVmAndSnapshotSections(result, sortedPages, gecko, files)}
+  <section id="conclusion" class="conclusion-section"><h2>${localized(REPORT_SECTIONS.conclusion)}</h2>
+  ${(result.analystNotes ?? []).map((note) => `<p class="analyst-note">${localized(note)}</p>`).join('')}
+  <div data-filter-conclusion class="notice ${result.issues.length ? 'warning' : 'success'}">${localized(summaryConclusionCopy(result))}</div>${issuesHtml}</section>`;
+    const tail = `<footer>${localized({
         zh: '由 @lynx-js/trace-query 内存分析生成',
         en: 'Generated by @lynx-js/trace-query memory analysis',
     })}</footer>
-</main>
+</main></div>
 ${chartScript(charts, result.trace.startTsMs)}
 ${reportFilterScript()}
 ${pageNavigationScript()}
+${reportNavigationScript()}
+${snapshots ? `<script type="application/json" id="memory-report-snapshots">${JSON.stringify(snapshots).replace(/</g, '\\u003c')}</script><script src="assets/bridge.js"></script>` : ''}
 </body></html>`;
     const resolvedPath = path.resolve(outputPath);
     fs.mkdirSync(path.dirname(resolvedPath), { recursive: true });
-    fs.writeFileSync(resolvedPath, html, 'utf8');
+    // Source pages and the embedded heap JSON have now been generated. Stamp the run
+    // before emitting its own timings, without rendering large snapshots a second time.
+    contentReady?.();
+    const fd = fs.openSync(resolvedPath, 'w');
+    try {
+        for (const part of [header, analysisRunLine(result.analysisRun), body, renderStepTimings(result.analysisRun), tail])
+            fs.writeFileSync(fd, part, 'utf8');
+    }
+    finally {
+        fs.closeSync(fd);
+    }
     return resolvedPath;
 }
 //# sourceMappingURL=memory_analysis_report.js.map
 
 /***/ },
 
+/***/ 9176
+(__unused_webpack_module, exports, __webpack_require__) {
+
+"use strict";
+
+// Copyright 2026 The Lynx Authors. All rights reserved.
+// Licensed under the Apache License Version 2.0 that can be found in the
+// LICENSE file in the root directory of this source tree.
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.importCacheBreakdown = importCacheBreakdown;
+const holder_tree_1 = __webpack_require__(8298);
+function object(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value))
+        throw new Error('Invalid cache evidence object');
+    return value;
+}
+function array(value) {
+    if (!Array.isArray(value))
+        throw new Error('Invalid cache evidence array');
+    return value;
+}
+function count(value) {
+    if (!Number.isSafeInteger(value) || value < 0)
+        throw new Error('Invalid cache evidence number');
+    return value;
+}
+function text(value) {
+    if (typeof value !== 'string' || !value)
+        throw new Error('Invalid cache evidence text');
+    return value;
+}
+/** Recompute mutually exclusive rows from measured allocations, never prose or sampled objects. */
+function importCacheBreakdown(evidence, finding, refs, context) {
+    if (finding['allocation_breakdown'] === undefined)
+        return undefined;
+    const spec = object(finding['allocation_breakdown']);
+    const ref = text(spec['evidence_ref']);
+    const match = /^\/snapshots\/(\d+)\/residual\/cache_retention$/.exec(ref);
+    if (!match || !refs.includes(ref))
+        throw new Error('Cache breakdown must reference its measured evidence');
+    const snapshot = object(array(evidence['snapshots'])[Number(match[1])]);
+    const identities = context.snapshots.filter((s) => s.sha256 === snapshot['sha256']);
+    if (identities.length !== 1)
+        throw new Error('Cache breakdown requires unique snapshot identity');
+    const nodeCount = count(snapshot['node_count']);
+    const residual = object(snapshot['residual']);
+    const measured = object(residual['cache_retention']);
+    const compact = measured['version'] === 'holder-retention-3';
+    const generic = compact || measured['version'] === 'holder-retention-2';
+    const trees = new Map();
+    if (!generic && measured['version'] !== 'vm-cache-retention-1')
+        throw new Error('Unsupported retention evidence');
+    const node = (raw) => {
+        const n = object(raw);
+        const result = { nodeIndex: count(n['ord']), nodeId: count(n['id']), bytes: count(n['self']) };
+        if (result.nodeIndex >= nodeCount)
+            throw new Error('Cache node ordinal out of bounds');
+        return result;
+    };
+    const owners = new Map();
+    const declared = new Map();
+    if (generic) {
+        // All findings for this snapshot contribute their explicit holder
+        // selections. The representative_objects display limit does not apply.
+        for (const raw of array(object(evidence['analysis'])['findings'])) {
+            const related = object(raw);
+            if (!related['allocation_breakdown'])
+                continue;
+            const selection = object(related['allocation_breakdown']);
+            if (selection['evidence_ref'] !== ref)
+                continue;
+            const relatedRefs = array(related['evidence_refs']).map(text);
+            const seen = new Set();
+            for (const rawHolder of array(selection['holders'])) {
+                const holder = object(rawHolder);
+                const label = text(holder['label']);
+                const pointer = text(holder['evidence_ref']);
+                if (!label.trim() ||
+                    label.length > 80 ||
+                    !/^\/(?:snapshots|queries)\/\d+\//.test(pointer) ||
+                    /~(?![01])/u.test(pointer) ||
+                    /\/residual\/cache_retention(?:\/|$)/.test(pointer) ||
+                    !relatedRefs.some((parent) => pointer === parent || pointer.startsWith(`${parent}/`)))
+                    throw new Error('Invalid declared holder evidence reference');
+                let current = evidence;
+                let hash;
+                for (const token of pointer.slice(1).split('/')) {
+                    if (!current || typeof current !== 'object')
+                        throw new Error('Unresolved holder evidence reference');
+                    const entry = current;
+                    hash = entry['snapshot_sha256'] ?? entry['sha256'] ?? hash;
+                    const key = token.replace(/~1/g, '/').replace(/~0/g, '~');
+                    if (!Object.prototype.hasOwnProperty.call(entry, key))
+                        throw new Error('Unresolved holder evidence reference');
+                    current = entry[key];
+                }
+                const n = node(current);
+                const identity = JSON.stringify([n.nodeIndex, label]);
+                if (hash !== snapshot['sha256'] || seen.has(identity))
+                    throw new Error('Ambiguous or duplicate declared holder');
+                seen.add(identity);
+                declared.set(JSON.stringify([label, pointer]), n);
+            }
+        }
+    }
+    const verified = new Set();
+    for (const raw of array(measured['owners'])) {
+        const owner = object(raw);
+        const n = node(owner['node']);
+        if (compact)
+            trees.set(n.nodeIndex, (0, holder_tree_1.holderTree)(owner, nodeCount));
+        const labels = array(owner['labels']).map(text);
+        if (owners.has(n.nodeIndex) ||
+            !labels.length ||
+            new Set(labels).size !== labels.length ||
+            labels.some((label) => !label.trim() || label.length > 80) ||
+            !array(owner['root_path']).length)
+            throw new Error('Invalid cache owner identity');
+        if (generic) {
+            const sources = array(owner['sources']).map(object);
+            if (!sources.length || labels.some((label) => !sources.some((source) => source['label'] === label)))
+                throw new Error('Missing holder selection evidence');
+            for (const source of sources) {
+                const key = JSON.stringify([text(source['label']), text(source['evidence_ref'])]);
+                const selected = declared.get(key);
+                if (!labels.includes(source['label']) ||
+                    !selected ||
+                    selected.nodeId !== n.nodeId ||
+                    selected.nodeIndex !== n.nodeIndex)
+                    throw new Error('Measured holder differs from the declared evidence');
+                verified.add(key);
+            }
+            let from = 0;
+            const visited = new Set([from]);
+            for (const rawStep of array(owner['root_path'])) {
+                const step = object(rawStep), to = node(step['to']);
+                if (node(step['from']).nodeIndex !== from ||
+                    visited.has(to.nodeIndex) ||
+                    object(step['edge'])['type'] === 'weak')
+                    throw new Error('Invalid holder root path');
+                from = to.nodeIndex;
+                visited.add(from);
+            }
+            if (from !== n.nodeIndex || node(object(array(owner['root_path']).at(-1))['to']).nodeId !== n.nodeId)
+                throw new Error('Holder root path does not reach the selected node');
+        }
+        else if (!array(owner['identity_edges']).length)
+            throw new Error('Missing legacy cache identity');
+        owners.set(n.nodeIndex, { label: labels.join(' / '), labels, nodeIndex: n.nodeIndex, nodeId: n.nodeId });
+    }
+    if (verified.size !== declared.size)
+        throw new Error('Declared holders have not been measured');
+    const labelCounts = new Map();
+    for (const owner of owners.values())
+        labelCounts.set(owner.label, (labelCounts.get(owner.label) ?? 0) + 1);
+    for (const owner of owners.values()) {
+        if (labelCounts.get(owner.label) > 1)
+            owner.label += ` @${owner.nodeId}`;
+    }
+    const pending = new Map();
+    for (const raw of array(residual['unclassified'])) {
+        const n = node(raw);
+        if (pending.has(n.nodeId))
+            throw new Error('Duplicate unclassified allocation');
+        pending.set(n.nodeId, n);
+    }
+    if ([...pending.values()].reduce((sum, n) => sum + n.bytes, 0) !== count(residual['unclassified_bytes']) ||
+        count(residual['target_bytes']) !== count(residual['known_non_leak_bytes']) + count(residual['unclassified_bytes']))
+        throw new Error('Cache allocation totals do not reconcile');
+    const selected = array(spec['node_ids']).map(count);
+    if (new Set(selected).size !== selected.length)
+        throw new Error('Duplicate selected cache allocation');
+    const wanted = new Set(selected);
+    const rows = new Map();
+    const ords = new Set();
+    for (const raw of array(measured['allocations'])) {
+        const allocation = object(raw);
+        const n = node(allocation['node']);
+        const expected = pending.get(n.nodeId);
+        const type = text(object(allocation['node'])['type']);
+        let stringPreview;
+        if (allocation['string_preview'] !== undefined) {
+            const preview = object(allocation['string_preview']);
+            if (!['string', 'concatenated string', 'sliced string'].includes(type) ||
+                typeof preview['text'] !== 'string' ||
+                preview['text'].length > 256 ||
+                typeof preview['truncated'] !== 'boolean')
+                throw new Error('Invalid allocation string preview');
+            const length = [...preview['text']].length;
+            if (length > 128 || (preview['truncated'] && length !== 128))
+                throw new Error('Invalid allocation string preview length');
+            stringPreview = { text: preview['text'], truncated: preview['truncated'] };
+        }
+        const otherRoot = allocation['other_root'];
+        const gcAtom = allocation['gc_atom'];
+        if (!expected ||
+            expected.nodeIndex !== n.nodeIndex ||
+            expected.bytes !== n.bytes ||
+            ords.has(n.nodeIndex) ||
+            typeof otherRoot !== 'boolean' ||
+            typeof gcAtom !== 'boolean' ||
+            (gcAtom && (context.engineMode !== 'gc' || type !== 'string')))
+            throw new Error('Cache allocation identity or engine mode mismatch');
+        pending.delete(n.nodeId);
+        ords.add(n.nodeIndex);
+        const routes = compact ? array(allocation['owner_ords']).map(value => {
+            const ord = count(value), owner = owners.get(ord);
+            if (!owner || !trees.get(ord)?.has(n.nodeIndex))
+                throw new Error('Missing holder tree route to allocation');
+            return { owner, path: '' };
+        }).sort((a, b) => a.owner.nodeIndex - b.owner.nodeIndex) : array(allocation['owner_paths'])
+            .map((rawRoute) => {
+            const route = object(rawRoute);
+            const owner = owners.get(count(route['owner_ord']));
+            if (!owner)
+                throw new Error('Unknown cache owner');
+            let from = owner.nodeIndex;
+            const visited = new Set([from]);
+            const names = array(route['edges']).map((rawEdge) => {
+                const edge = object(rawEdge);
+                count(edge['index']);
+                const to = count(edge['to_ord']);
+                if (edge['from_ord'] !== from || to >= nodeCount || visited.has(to) || edge['type'] === 'weak')
+                    throw new Error('Invalid cache retention path');
+                from = to;
+                visited.add(to);
+                return text(edge['name']);
+            });
+            if (from !== n.nodeIndex)
+                throw new Error('Cache path does not reach allocation');
+            return { owner, path: `${owner.label} → ${names.join(' → ') || `@${n.nodeId}`}` };
+        })
+            .sort((a, b) => a.owner.nodeIndex - b.owner.nodeIndex);
+        const ownerOrds = routes.map((r) => r.owner.nodeIndex);
+        if (new Set(ownerOrds).size !== ownerOrds.length)
+            throw new Error('Duplicate cache owner path');
+        if (!wanted.delete(n.nodeId))
+            continue;
+        const key = JSON.stringify([ownerOrds, otherRoot, gcAtom]);
+        if (!rows.has(key))
+            rows.set(key, { bytes: 0, count: 0, owners: routes.map((r) => r.owner), otherRoot, gcAtom, samples: [] });
+        const row = rows.get(key);
+        row.bytes += n.bytes;
+        row.count++;
+        if (row.samples.length < 10)
+            row.samples.push({ ...n, type, stringPreview, paths: routes.map(r => {
+                    if (!compact)
+                        return r.path;
+                    const names = (0, holder_tree_1.holderPath)(trees.get(r.owner.nodeIndex), n.nodeIndex).map(e => e.name);
+                    return `${r.owner.label} → ${names.join(' → ') || `@${n.nodeId}`}`;
+                }) });
+    }
+    if (pending.size || wanted.size)
+        throw new Error('Incomplete cache allocation coverage');
+    return {
+        snapshotId: identities[0].snapshotId,
+        bytes: [...rows.values()].reduce((sum, row) => sum + row.bytes, 0),
+        nodeIds: selected,
+        rows: [...rows.values()],
+    };
+}
+//# sourceMappingURL=memory_cache_retention.js.map
+
+/***/ },
+
+/***/ 6377
+(__unused_webpack_module, exports, __webpack_require__) {
+
+"use strict";
+
+// Copyright 2026 The Lynx Authors. All rights reserved.
+// Licensed under the Apache License Version 2.0 that can be found in the
+// LICENSE file in the root directory of this source tree.
+var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    var desc = Object.getOwnPropertyDescriptor(m, k);
+    if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+      desc = { enumerable: true, get: function() { return m[k]; } };
+    }
+    Object.defineProperty(o, k2, desc);
+}) : (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    o[k2] = m[k];
+}));
+var __setModuleDefault = (this && this.__setModuleDefault) || (Object.create ? (function(o, v) {
+    Object.defineProperty(o, "default", { enumerable: true, value: v });
+}) : function(o, v) {
+    o["default"] = v;
+});
+var __importStar = (this && this.__importStar) || (function () {
+    var ownKeys = function(o) {
+        ownKeys = Object.getOwnPropertyNames || function (o) {
+            var ar = [];
+            for (var k in o) if (Object.prototype.hasOwnProperty.call(o, k)) ar[ar.length] = k;
+            return ar;
+        };
+        return ownKeys(o);
+    };
+    return function (mod) {
+        if (mod && mod.__esModule) return mod;
+        var result = {};
+        if (mod != null) for (var k = ownKeys(mod), i = 0; i < k.length; i++) if (k[i] !== "default") __createBinding(result, mod, k[i]);
+        __setModuleDefault(result, mod);
+        return result;
+    };
+})();
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.residualInputDigest = residualInputDigest;
+exports.residualAnalyzerContext = residualAnalyzerContext;
+exports.prepareMemoryResidualAnalysis = prepareMemoryResidualAnalysis;
+exports.applyMemoryResidualResults = applyMemoryResidualResults;
+exports.refreshResidualSummary = refreshResidualSummary;
+const crypto_1 = __webpack_require__(6982);
+const fs = __importStar(__webpack_require__(9896));
+const path = __importStar(__webpack_require__(6928));
+const query_memory_snapshot_1 = __webpack_require__(1919);
+const memory_cache_retention_1 = __webpack_require__(9176);
+const memory_retention_path_1 = __webpack_require__(3475);
+function digest(value) {
+    return (0, crypto_1.createHash)('sha256').update(JSON.stringify(value)).digest('hex');
+}
+function residualInputDigest(result, analysis) {
+    const page = result.pages.find((item) => item.instanceId === analysis.instanceId);
+    const vm = result.vms.find((item) => item.id === analysis.vmId);
+    return digest({
+        trace: result.trace,
+        page: [page?.instanceId, page?.url, page?.btsCreateTsMs, analysis.destroyTsMs],
+        vm: [vm?.id, vm?.ptr, vm?.generation, vm?.createTsMs, vm?.destroyTsMs, vm?.type, page?.btsVmType],
+        slot: analysis.slotId,
+        snapshots: analysis.snapshotIds.map((id) => {
+            const snapshot = result.snapshots.find((item) => item.snapshotId === id);
+            if (!snapshot)
+                throw new Error(`Missing snapshot metadata: ${id}`);
+            const metadata = { ...snapshot };
+            delete metadata.outputPath;
+            delete metadata.extractionError;
+            return metadata;
+        }),
+    });
+}
+function residualAnalyzerContext(result, analysis) {
+    const type = result.vms.find((vm) => vm.id === analysis.vmId)?.type ?? '';
+    return {
+        kind: 'bts_residual',
+        sequence: 'same-page-post-exit',
+        engineMode: /\(gc\)$/i.test(type) ? 'gc' : /\(rc\)$/i.test(type) ? 'rc' : 'unknown',
+        vmId: analysis.vmId,
+        instanceId: analysis.instanceId,
+        slotId: analysis.slotId,
+        snapshots: analysis.snapshotIds.flatMap((id) => {
+            const snapshot = result.snapshots.find((item) => item.snapshotId === id);
+            return snapshot.integrity === 'complete' && !snapshot.identityError && snapshot.sha256
+                ? [{ snapshotId: id, sha256: snapshot.sha256, captureTsMs: snapshot.captureTsMs }]
+                : [];
+        }),
+    };
+}
+function captureGaps(result, analysis) {
+    const snapshots = analysis.snapshotIds.map((id) => result.snapshots.find((item) => item.snapshotId === id));
+    const complete = snapshots.filter((item) => item.integrity === 'complete' && !item.identityError);
+    return [
+        ...new Set([
+            ...snapshots.flatMap((item) => (item.identityError ? [item.identityError] : [])),
+            ...(snapshots.length === 0 ? ['没有该销毁页面的 residual 快照，无法分析对象残留。'] : []),
+            ...snapshots.flatMap((item) => (item.extractionError ? [`${item.snapshotId}: ${item.extractionError}`] : [])),
+            ...(snapshots.length && !analysis.tailComplete ? ['序列末端未完整覆盖，展示的是末次有效观察。'] : []),
+            ...(new Set(complete.map((item) => item.includeInternalAllocations)).size > 1
+                ? ['快照 include_internal_allocations 不一致，统计不可直接比较。']
+                : []),
+        ]),
+    ];
+}
+/** Extract every residual record, preserving failures and later observations. */
+async function prepareMemoryResidualAnalysis(traceQuery, result, directory) {
+    for (const analysis of result.residualAnalyses) {
+        analysis.findings = [];
+        analysis.translations = undefined;
+        analysis.reportHtml = undefined;
+        analysis.reportPath = undefined;
+        analysis.evidencePath = undefined;
+        analysis.leakBytes = undefined;
+        analysis.leakSizeBasis = undefined;
+        analysis.analyzerVersion = undefined;
+        analysis.rulesVersion = undefined;
+        analysis.knownNonLeakBytes = undefined;
+        for (const id of analysis.snapshotIds) {
+            const snapshot = result.snapshots.find((item) => item.snapshotId === id);
+            if (snapshot.integrity === 'metadata-only') {
+                snapshot.extractionError = undefined;
+                snapshot.outputPath = undefined;
+                snapshot.sha256 = undefined;
+                continue;
+            }
+            try {
+                const file = path.join(directory, `${snapshot.sliceId}.heapsnapshot`);
+                Object.assign(snapshot, await (0, query_memory_snapshot_1.extractMemorySnapshot)(traceQuery, id, file), {
+                    integrity: 'complete',
+                    extractionError: undefined,
+                });
+            }
+            catch (error) {
+                snapshot.integrity = 'incomplete';
+                snapshot.extractionError = String(error);
+            }
+        }
+        const snapshots = analysis.snapshotIds.map((id) => result.snapshots.find((item) => item.snapshotId === id));
+        const valid = snapshots.filter((item) => !item.identityError && (item.integrity === 'complete' || item.integrity === 'metadata-only'));
+        const latest = valid[valid.length - 1];
+        analysis.latestSnapshotId = latest?.snapshotId;
+        analysis.residualBytes = latest?.retainedBytes;
+        analysis.tailComplete = latest !== undefined && latest === snapshots[snapshots.length - 1];
+        analysis.gaps = captureGaps(result, analysis);
+        analysis.status =
+            analysis.tailComplete && latest?.retainedBytes === 0
+                ? 'cleared'
+                : analysis.gaps.length
+                    ? 'insufficient'
+                    : 'pending';
+        analysis.inputDigest = residualInputDigest(result, analysis);
+        analysis.analyzerContext = residualAnalyzerContext(result, analysis);
+        fs.mkdirSync(directory, { recursive: true });
+        analysis.contextPath = path.resolve(directory, `${analysis.reportAnchor}.context.json`);
+        fs.writeFileSync(analysis.contextPath, JSON.stringify(analysis.analyzerContext, null, 2));
+    }
+    refreshResidualSummary(result);
+}
+function object(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value))
+        throw new Error('Expected JSON object');
+    return value;
+}
+function text(value) {
+    if (typeof value !== 'string' || !value.trim())
+        throw new Error('Expected nonempty text');
+    return value;
+}
+function strings(value) {
+    if (!Array.isArray(value) || value.some((item) => typeof item !== 'string'))
+        throw new Error('Expected string array');
+    return value;
+}
+function readTranslations(texts, translations) {
+    const result = Object.create(null);
+    for (const source of new Set(texts)) {
+        if (!translations || !Object.prototype.hasOwnProperty.call(translations, source)) {
+            throw new Error(`Missing Chinese/English translation for residual text: ${source.slice(0, 80)}`);
+        }
+        const copy = object(translations[source]);
+        result[source] = { zh: text(copy['zh']), en: text(copy['en']) };
+    }
+    return result;
+}
+function resolveEvidenceRef(evidence, ref) {
+    if (/~(?![01])/u.test(ref) ||
+        !/^\/(snapshots|queries|comparisons|source_evidence|source_materials|analysis\/observations)\/\d+(?:\/|$)/.test(ref)) {
+        throw new Error(`Invalid evidence reference: ${ref}`);
+    }
+    let current = evidence;
+    for (const key of ref
+        .slice(1)
+        .split('/')
+        .map((part) => part.replace(/~1/g, '/').replace(/~0/g, '~'))) {
+        if (current === null || typeof current !== 'object' || !Object.prototype.hasOwnProperty.call(current, key)) {
+            throw new Error(`Unresolved evidence reference: ${ref}`);
+        }
+        current = current[key];
+    }
+    return current;
+}
+function validateRefs(evidence, refs) {
+    if (!refs.length)
+        throw new Error('A finding must have evidence references');
+    for (const ref of refs)
+        resolveEvidenceRef(evidence, ref);
+}
+/** Structured node evidence requires navigation or a visible explanation for its absence. */
+function containsMeasuredNode(value) {
+    const pending = [value];
+    while (pending.length) {
+        const item = pending.pop();
+        if (!item || typeof item !== 'object')
+            continue;
+        const node = item;
+        if (Number.isSafeInteger(node['ord']) &&
+            node['ord'] >= 0 &&
+            Number.isSafeInteger(node['id']) &&
+            node['id'] >= 0)
+            return true;
+        for (const child of Object.values(item))
+            if (child && typeof child === 'object')
+                pending.push(child);
+    }
+    return false;
+}
+function representativeObjects(evidence, finding, refs, context) {
+    const anchors = finding['representative_objects'];
+    const gap = finding['object_anchor_gap'];
+    if (gap !== undefined && text(gap).length > 2000)
+        throw new Error('Object anchor gap exceeds 2000 characters');
+    if ((anchors === undefined || (Array.isArray(anchors) && !anchors.length)) &&
+        gap === undefined &&
+        refs.some((ref) => /^\/(?:queries|snapshots)\//.test(ref) && containsMeasuredNode(resolveEvidenceRef(evidence, ref)))) {
+        throw new Error('Measured node evidence requires representative objects or an explicit object_anchor_gap');
+    }
+    if (anchors === undefined)
+        return undefined;
+    if (!Array.isArray(anchors) || anchors.length > 10)
+        throw new Error('Expected at most 10 representative objects');
+    const nodes = new Set();
+    const labels = new Set();
+    return anchors.map((raw) => {
+        const anchor = object(raw);
+        const label = text(anchor['label']);
+        const ref = text(anchor['evidence_ref']);
+        validateRefs(evidence, [ref]);
+        if (label.length > 80 ||
+            !/^\/(?:queries|snapshots)\/\d+\//.test(ref) ||
+            !refs.some((parent) => ref === parent || ref.startsWith(`${parent}/`))) {
+            throw new Error('Representative object must belong to its finding evidence');
+        }
+        let current = evidence;
+        let hash;
+        for (const token of ref.slice(1).split('/')) {
+            const row = current;
+            hash = row['snapshot_sha256'] ?? row['sha256'] ?? hash;
+            current = row[token.replace(/~1/g, '/').replace(/~0/g, '~')];
+        }
+        const node = object(current);
+        const nodeIndex = node['ord'];
+        const nodeId = node['id'];
+        const snapshots = context.snapshots.filter((item) => item.sha256 === hash);
+        const source = evidence['snapshots'].find((item) => item['sha256'] === hash);
+        if (snapshots.length !== 1 ||
+            !Number.isSafeInteger(nodeIndex) ||
+            nodeIndex < 0 ||
+            !Number.isSafeInteger(source?.['node_count']) ||
+            nodeIndex >= source['node_count'] ||
+            !Number.isSafeInteger(nodeId) ||
+            nodeId < 0) {
+            throw new Error('Representative object requires a measured node and unique snapshot identity');
+        }
+        const key = `${hash}:${nodeIndex}`;
+        if (nodes.has(key) || labels.has(label))
+            throw new Error('Duplicate representative object');
+        nodes.add(key);
+        labels.add(label);
+        return { label, snapshotId: snapshots[0].snapshotId, nodeIndex, nodeId };
+    });
+}
+/** Resolve hashes only within the referenced evidence, never from finding prose. */
+function findingSnapshotIds(evidence, refs, context) {
+    const hashes = new Set();
+    const collect = (value) => {
+        if (!value || typeof value !== 'object')
+            return;
+        if (Array.isArray(value)) {
+            value.forEach(collect);
+            return;
+        }
+        for (const [key, child] of Object.entries(value)) {
+            if ((key === 'sha256' || key === 'snapshot_sha256') && typeof child === 'string')
+                hashes.add(child);
+            else if (typeof child === 'object')
+                collect(child);
+        }
+    };
+    for (const ref of refs) {
+        const keys = ref
+            .slice(1)
+            .split('/')
+            .map((key) => key.replace(/~1/g, '/').replace(/~0/g, '~'));
+        let current = evidence;
+        for (const key of keys) {
+            if (!current || typeof current !== 'object')
+                break;
+            const row = current;
+            // A reference to a nested path inherits its sample/snapshot identity.
+            for (const field of ['sha256', 'snapshot_sha256']) {
+                if (typeof row[field] === 'string')
+                    hashes.add(row[field]);
+            }
+            current = row[key];
+        }
+        collect(current);
+    }
+    return context.snapshots.filter((snapshot) => hashes.has(snapshot.sha256)).map((snapshot) => snapshot.snapshotId);
+}
+/** Validates the whole import before replacing any previous page conclusions. */
+function applyMemoryResidualResults(result, input, baseDirectory = '.') {
+    if (result.schemaVersion !== 4 || input.schemaVersion !== 1 || !Array.isArray(input.pages)) {
+        throw new Error('Unsupported memory analysis or residual import schema');
+    }
+    const seen = new Set();
+    const updates = input.pages.map((entry) => {
+        const analysis = result.residualAnalyses.find((item) => item.id === entry.analysisId);
+        if (!analysis || seen.has(entry.analysisId))
+            throw new Error(`Unknown or duplicate analysis: ${entry.analysisId}`);
+        seen.add(entry.analysisId);
+        if (entry.inputDigest !== residualInputDigest(result, analysis))
+            throw new Error(`Stale residual result: ${entry.analysisId}`);
+        const evidence = object(JSON.parse(fs.readFileSync(path.resolve(baseDirectory, text(entry.evidencePath)), 'utf8')));
+        const finalAnalysis = object(evidence['analysis']);
+        const expectedContext = residualAnalyzerContext(result, analysis);
+        if (JSON.stringify(evidence['residual_context']) !== JSON.stringify(expectedContext)) {
+            throw new Error('Analyzer must receive the matching engine mode and complete same-page residual sequence');
+        }
+        if (finalAnalysis['status'] !== 'final')
+            throw new Error('Only finalized analyzer findings can be imported');
+        text(object(evidence['inquiry'])['question']);
+        text(finalAnalysis['scope']);
+        const gaps = strings(finalAnalysis['gaps']);
+        const snapshots = evidence['snapshots'];
+        const latest = result.snapshots.find((item) => item.snapshotId === analysis.latestSnapshotId);
+        if (!Array.isArray(snapshots) ||
+            snapshots.length !== expectedContext.snapshots.length ||
+            snapshots.some((item, index) => object(item)['sha256'] !== expectedContext.snapshots[index]?.sha256) ||
+            !latest?.sha256 ||
+            !snapshots.some((item) => object(item)['sha256'] === latest.sha256)) {
+            throw new Error('Analyzer evidence must include the latest valid residual snapshot hash');
+        }
+        const rawFindings = finalAnalysis['findings'];
+        if (!Array.isArray(rawFindings) ||
+            !Array.isArray(entry.decisions) ||
+            entry.decisions.length !== rawFindings.length) {
+            throw new Error('Every analyzer finding needs exactly one disposition');
+        }
+        const findingIds = new Set();
+        const findings = rawFindings.map((raw) => {
+            const finding = object(raw);
+            const id = text(finding['id']);
+            if (findingIds.has(id))
+                throw new Error(`Duplicate finding: ${id}`);
+            findingIds.add(id);
+            const decisions = entry.decisions.filter((item) => item.findingId === id);
+            const decision = decisions[0];
+            if (decisions.length !== 1 ||
+                !decision ||
+                !['confirmed', 'suspected', 'retained', 'excluded', 'information', 'known-non-leak'].includes(decision.disposition) ||
+                !['high', 'medium', 'low'].includes(decision.confidence))
+                throw new Error(`Invalid finding disposition: ${id}`);
+            const refs = strings(finding['evidence_refs']);
+            validateRefs(evidence, refs);
+            if (decision.disposition === 'excluded' || decision.disposition === 'known-non-leak') {
+                if (!decision.exclusion)
+                    throw new Error('Excluded findings require a versioned rule and evidence');
+                text(decision.exclusion.ruleId);
+                text(decision.exclusion.version);
+                text(decision.exclusion.reason);
+                validateRefs(evidence, decision.exclusion.evidenceRefs);
+            }
+            if (decision.disposition === 'known-non-leak') {
+                const exclusion = decision.exclusion;
+                const last = object(snapshots.at(-1));
+                const residual = object(last['residual']);
+                const rules = Array.isArray(residual['rules']) ? residual['rules'] : [];
+                const rule = rules.find((row) => object(row)['rule_id'] === exclusion.ruleId);
+                if (!rule ||
+                    object(rule)['version'] !== exclusion.version ||
+                    entry.rulesVersion !== exclusion.version ||
+                    !Number.isSafeInteger(exclusion.bytes) ||
+                    exclusion.bytes < 0 ||
+                    object(rule)['bytes'] !== exclusion.bytes ||
+                    (exclusion.ruleId === 'gc-atom-string' && expectedContext.engineMode !== 'gc') ||
+                    !['debugger', 'object-shape', 'builtin-function', 'gc-atom-string', 'vm-current-app-id'].includes(exclusion.ruleId)) {
+                    throw new Error('Known non-leak finding must match the latest analyzer rule evidence and engine mode');
+                }
+                const ruleRef = `/snapshots/${snapshots.length - 1}/residual/rules/${rules.indexOf(rule)}`;
+                if (!refs.includes(ruleRef) || !exclusion.evidenceRefs.includes(ruleRef)) {
+                    throw new Error('Known non-leak finding must reference its latest rule evidence');
+                }
+            }
+            const conclusion = text(finding['conclusion']);
+            const anchors = representativeObjects(evidence, finding, refs, expectedContext);
+            if (decision.disposition === 'confirmed' && anchors?.length && !finding['retention_path']) {
+                throw new Error(`Confirmed finding ${id} with concrete objects requires a measured retention path`);
+            }
+            const copy = input.translations?.[conclusion];
+            return {
+                id,
+                title: text(finding['title']),
+                conclusion,
+                evidence_refs: refs,
+                snapshotIds: findingSnapshotIds(evidence, refs, expectedContext),
+                representativeObjects: anchors,
+                retentionPath: (0, memory_retention_path_1.importRetentionPath)(evidence, finding, refs, expectedContext, anchors, [...new Set([conclusion, ...(copy ? [copy.zh, copy.en] : [])])], result),
+                allocationBreakdown: (0, memory_cache_retention_1.importCacheBreakdown)(evidence, finding, refs, expectedContext),
+                limitations: [
+                    ...new Set([
+                        ...strings(finding['limitations']),
+                        ...(finding['object_anchor_gap'] === undefined ? [] : [text(finding['object_anchor_gap'])]),
+                    ]),
+                ],
+                disposition: decision.disposition,
+                confidence: decision.confidence,
+                exclusion: decision.exclusion,
+            };
+        });
+        const reportPath = path.resolve(baseDirectory, text(entry.reportPath));
+        const allocated = new Set();
+        for (const finding of findings) {
+            for (const id of finding.allocationBreakdown?.nodeIds ?? []) {
+                const key = `${finding.allocationBreakdown.snapshotId}:${id}`;
+                if (allocated.has(key))
+                    throw new Error('Overlapping finding allocation breakdowns');
+                allocated.add(key);
+            }
+        }
+        const reportHtml = fs.readFileSync(reportPath, 'utf8');
+        if (!/<html[\s>]/i.test(reportHtml))
+            throw new Error('Expected an analyzer HTML report');
+        const confirmed = findings.some((item) => item.disposition === 'confirmed');
+        const knownFindings = findings.filter((item) => item.disposition === 'known-non-leak');
+        if (new Set(knownFindings.map((item) => item.exclusion.ruleId)).size !== knownFindings.length)
+            throw new Error('Duplicate known non-leak rule');
+        const knownNonLeakBytes = knownFindings.reduce((sum, item) => sum + item.exclusion.bytes, 0);
+        if (knownNonLeakBytes > (analysis.residualBytes ?? 0))
+            throw new Error('Known non-leak size exceeds slot residual');
+        if (confirmed &&
+            (!analysis.tailComplete ||
+                analysis.residualBytes === 0 ||
+                analysis.snapshotIds.some((id) => result.snapshots.find((item) => item.snapshotId === id)?.identityError))) {
+            throw new Error('Cannot confirm a current page leak with ambiguous identity, an incomplete tail, or a cleared slot');
+        }
+        if (entry.leakBytes !== undefined &&
+            (!confirmed || !Number.isFinite(entry.leakBytes) || entry.leakBytes < 0 || !entry.leakSizeBasis)) {
+            throw new Error('Quantified leak size requires confirmed findings and a non-overlapping size basis');
+        }
+        const status = analysis.status === 'cleared'
+            ? 'cleared'
+            : confirmed
+                ? 'confirmed'
+                : findings.some((item) => item.disposition === 'suspected')
+                    ? 'suspected'
+                    : findings.some((item) => item.disposition === 'retained')
+                        ? 'retained'
+                        : knownFindings.length &&
+                            knownNonLeakBytes === analysis.residualBytes &&
+                            analysis.tailComplete &&
+                            !gaps.length &&
+                            !captureGaps(result, analysis).length
+                            ? 'known-non-leak'
+                            : findings.some((item) => item.disposition === 'excluded')
+                                ? 'excluded'
+                                : 'insufficient';
+        const translations = readTranslations([
+            ...findings.flatMap((finding) => [
+                finding.title,
+                finding.conclusion,
+                ...(finding.retentionPath?.steps.map((step) => step.text) ?? []),
+                ...(finding.retentionPath?.rootContext?.map((step) => step.text) ?? []),
+                ...Object.values(finding.retentionPath?.originGaps ?? {}),
+                ...(finding.retentionPath?.origins?.map((origin) => origin.text) ?? []),
+                ...(finding.retentionPath?.branches?.flatMap((b) => [
+                    ...b.steps.map((s) => s.text),
+                    ...(b.origins ?? []).map((o) => o.text),
+                ]) ?? []),
+                ...finding.limitations,
+                ...(finding.exclusion ? [finding.exclusion.reason] : []),
+            ]),
+            ...gaps,
+            ...(entry.leakSizeBasis ? [entry.leakSizeBasis] : []),
+        ], input.translations);
+        return {
+            analysis,
+            values: {
+                findings,
+                translations,
+                status,
+                gaps: [...new Set([...captureGaps(result, analysis), ...gaps])],
+                analyzerVersion: text(entry.analyzerVersion),
+                rulesVersion: text(entry.rulesVersion),
+                knownNonLeakBytes,
+                reportPath,
+                evidencePath: path.resolve(baseDirectory, entry.evidencePath),
+                reportHtml,
+                leakBytes: entry.leakBytes,
+                leakSizeBasis: entry.leakSizeBasis,
+            },
+        };
+    });
+    const failures = (input.failures ?? []).map((failure) => {
+        const analysis = result.residualAnalyses.find((item) => item.id === failure.analysisId);
+        if (!analysis || seen.has(failure.analysisId) || failure.inputDigest !== residualInputDigest(result, analysis)) {
+            throw new Error(`Unknown, duplicate or stale failed analysis: ${failure.analysisId}`);
+        }
+        seen.add(failure.analysisId);
+        const error = text(failure.error);
+        return { analysis, error, translations: readTranslations([error], input.translations) };
+    });
+    for (const update of updates)
+        Object.assign(update.analysis, update.values);
+    for (const failure of failures)
+        Object.assign(failure.analysis, {
+            status: 'failed',
+            findings: [],
+            translations: failure.translations,
+            reportHtml: undefined,
+            reportPath: undefined,
+            evidencePath: undefined,
+            leakBytes: undefined,
+            leakSizeBasis: undefined,
+            analyzerVersion: undefined,
+            rulesVersion: undefined,
+            knownNonLeakBytes: undefined,
+            gaps: [...captureGaps(result, failure.analysis), failure.error],
+        });
+    refreshResidualSummary(result);
+}
+function refreshResidualSummary(result) {
+    result.issues = result.issues.filter((issue) => issue.code !== 'bts_residual_confirmed');
+    for (const chart of result.sharedBtsSlotCharts) {
+        chart.events = (chart.events ?? []).filter((event) => event.name !== 'bts_residual_confirmed');
+    }
+    for (const analysis of result.residualAnalyses.filter((item) => item.status === 'confirmed')) {
+        const snapshot = result.snapshots.find((item) => item.snapshotId === analysis.latestSnapshotId);
+        const findings = analysis.findings.filter((item) => item.disposition === 'confirmed');
+        for (const finding of findings)
+            result.issues.push({
+                code: 'bts_residual_confirmed',
+                title: finding.title,
+                message: finding.conclusion,
+                titleText: analysis.translations?.[finding.title],
+                messageText: analysis.translations?.[finding.conclusion],
+                confidence: finding.confidence,
+                instanceIds: [analysis.instanceId],
+                vmId: analysis.vmId,
+                slotId: analysis.slotId,
+                snapshotIds: finding.snapshotIds,
+            });
+        const chartId = result.sharedBtsVmAnalyses.find((item) => item.vmId === analysis.vmId)?.chartId;
+        result.sharedBtsSlotCharts
+            .find((item) => item.id === chartId)
+            ?.events?.push({
+            name: 'bts_residual_confirmed',
+            tsMs: snapshot.captureTsMs,
+            instanceId: analysis.instanceId,
+            snapshotId: snapshot.snapshotId,
+            slotId: analysis.slotId,
+            residualBytes: analysis.residualBytes,
+            leakBytes: analysis.leakBytes,
+            leakSizeBasis: analysis.leakSizeBasis,
+            leakSizeBasisText: analysis.leakSizeBasis ? analysis.translations?.[analysis.leakSizeBasis] : undefined,
+            confidence: findings[0].confidence,
+            reportAnchor: analysis.reportAnchor,
+        });
+    }
+    const summary = result.summary;
+    summary.issueCount = result.issues.length;
+    summary.confirmedLeakPageCount = result.residualAnalyses.filter((item) => item.status === 'confirmed').length;
+    summary.suspectedPageCount = result.residualAnalyses.filter((item) => ['retained', 'suspected'].includes(item.status)).length;
+    summary.incompletePageCount = result.residualAnalyses.filter((item) => ['pending', 'failed', 'insufficient'].includes(item.status)).length;
+    if (result.valid)
+        summary.conclusion = `发现 ${summary.issueCount} 个内存 issue；泄漏 ${summary.confirmedLeakPageCount} 页，待核实 ${summary.suspectedPageCount} 页，分析未完成或证据不足 ${summary.incompletePageCount} 页。`;
+}
+//# sourceMappingURL=memory_residual_analysis.js.map
+
+/***/ },
+
+/***/ 3475
+(__unused_webpack_module, exports, __webpack_require__) {
+
+"use strict";
+
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.importRetentionPath = importRetentionPath;
+const page_object_review_1 = __webpack_require__(47);
+const business_impact_review_1 = __webpack_require__(5073);
+const representative_cuts_1 = __webpack_require__(344);
+const retention_coverage_1 = __webpack_require__(6666);
+function check(ok) {
+    if (!ok)
+        throw new Error('Invalid finding retention path or source evidence');
+}
+/** Rebuild links and excerpts from the referenced sample, never from labels in the explanation. */
+function importRetentionPath(evidence, finding, refs, context, anchors, conclusions, trace) {
+    if (finding['retention_path'] === undefined)
+        return undefined;
+    const spec = finding['retention_path'];
+    check(spec && (spec.branches === undefined || Array.isArray(spec.branches)));
+    const sections = [spec, ...(spec.branches ?? [])].map((s) => importSection(evidence, finding, refs, context, s));
+    const [main, ...branches] = sections;
+    check(main);
+    const witnesses = sections.map((s) => s.witness);
+    const nodes = (anchors ?? []).map((a) => ({
+        label: a.label,
+        id: a.nodeId,
+        ord: a.nodeIndex,
+        hash: context.snapshots.find((s) => s.snapshotId === a.snapshotId)?.sha256,
+    }));
+    (0, retention_coverage_1.checkRetentionCoverage)(finding['id'], witnesses, nodes, evidence['queries'], conclusions, true);
+    (0, retention_coverage_1.checkRetentionEntry)(finding['id'], witnesses, nodes, evidence['queries'], conclusions, context.slotId);
+    const upstream = spec.root_context && importSection(evidence, finding, refs, context, spec.root_context);
+    const snapshot = evidence['snapshots'].find((s) => s.sha256 === main.witness.hash);
+    (0, retention_coverage_1.checkRetentionPresentation)(finding['id'], spec, witnesses, nodes, conclusions, context.slotId, upstream?.witness, evidence['source_evidence'], evidence['source_materials'], snapshot?.source_scripts, evidence['queries'], (0, page_object_review_1.traceSourceBindings)(trace, evidence['residual_context'], main.witness.hash), snapshot?.prototype_method_audits);
+    check(!upstream?.section.origins);
+    (0, page_object_review_1.checkPageObjectReview)(evidence, finding, witnesses, trace);
+    (0, business_impact_review_1.checkBusinessImpactReview)(evidence, finding, witnesses);
+    const cuts = finding['representative_cuts'];
+    if (cuts !== undefined || evidence['schema_version'] === '1.5') {
+        const snapshot = evidence['snapshots'].find((s) => s.sha256 === main.witness.hash);
+        (0, representative_cuts_1.checkRepresentativeCuts)(cuts, snapshot, context.slotId, nodes.map((n) => n.id), witnesses.map((w) => w.endpoints.at(-1)));
+    }
+    return {
+        snapshotId: main.snapshotId,
+        ...main.section,
+        rootContext: upstream.section.steps,
+        ...(cuts
+            ? { representativeCuts: cuts }
+            : {}),
+        ...(spec.origin_gaps ? { originGaps: spec.origin_gaps } : {}),
+        ...(branches.length ? { branches: branches.map((s) => s.section) } : {}),
+    };
+}
+function importSection(evidence, finding, refs, context, spec) {
+    const match = /^\/queries\/(\d+)\/samples\/(\d+)\/(?:path|paths\/(\d+))$/.exec(spec?.path_ref);
+    check(match &&
+        refs.includes(spec.path_ref) &&
+        Array.isArray(spec.steps) &&
+        spec.steps.length &&
+        Number.isSafeInteger(spec.from_id));
+    const queries = evidence['queries'];
+    const sample = queries?.[Number(match[1])]?.samples?.[Number(match[2])];
+    const snapshots = context.snapshots.filter((s) => s.sha256 === sample?.snapshot_sha256);
+    const snap = evidence['snapshots'].find((s) => s.sha256 === sample?.snapshot_sha256);
+    check(sample && snapshots.length === 1 && snap && Number.isSafeInteger(snap.node_count));
+    const path = match[3] === undefined ? sample.path : sample.paths?.[Number(match[3])];
+    check(Array.isArray(path));
+    let at = path.findIndex((e) => e.from?.id === spec.from_id);
+    check(at >= 0);
+    const start = at;
+    const node = (n) => {
+        check(n &&
+            typeof n.name === 'string' &&
+            Number.isSafeInteger(n.id) &&
+            n.id >= 0 &&
+            Number.isSafeInteger(n.ord) &&
+            n.ord >= 0 &&
+            n.ord < snap.node_count);
+        return {
+            nodeId: n.id,
+            nodeIndex: n.ord,
+            label: `${n.name.replace(/ \[(?:holder )?(?:slot=\d+|untracked)\]$/, '')}@${n.id}`,
+        };
+    };
+    const origins = [];
+    const steps = spec.steps.map((step, stepIndex) => {
+        const start = at;
+        const first = path[at];
+        check(first &&
+            typeof step?.text === 'string' &&
+            step.text.trim() &&
+            step.text.length <= 2000 &&
+            Number.isSafeInteger(step.to_id));
+        const nodes = [node(first.from)], edges = [], ids = new Set([first.from.id]);
+        do {
+            const e = path[at], prev = path[at - 1];
+            check(e &&
+                e.edge &&
+                typeof e.edge.type === 'string' &&
+                e.edge.type &&
+                e.edge.type !== 'weak' &&
+                !e.bookkeeping &&
+                typeof e.edge.name === 'string' &&
+                !ids.has(e.to?.id) &&
+                (!prev || (prev.to.id === e.from.id && prev.to.ord === e.from.ord)));
+            nodes.push(node(e.to));
+            ids.add(e.to.id);
+            edges.push(`${e.edge.type}:${e.edge.name}`);
+            at++;
+        } while (nodes[nodes.length - 1].nodeId !== step.to_id);
+        const indices = step.source_indices;
+        // The standalone analyzer renders step.text verbatim. A heap-only reason must be visible there too.
+        const gap = step.source_gap;
+        if (!Array.isArray(indices) ||
+            (indices.length ? gap !== undefined : typeof gap !== 'string' || !gap.trim() || !step.text.includes(gap.trim()))) {
+            throw new Error(`Invalid retention path for finding ${finding['id']}, step ${stepIndex + 1} (@${first.from.id} → @${step.to_id}): ` +
+                'set step.source_indices to aligned holding-source citations; origin_annotations do not supply step code. ' +
+                'For a heap-only step use source_indices: [] and include its concrete source_gap reason in step.text.');
+        }
+        const source = (i) => {
+            const s = evidence['source_evidence']?.[i];
+            check(Number.isSafeInteger(i) &&
+                i >= 0 &&
+                refs.includes(`/source_evidence/${i}`) &&
+                s &&
+                s.snapshot_sha256 === snap.sha256 &&
+                ids.has(s.target_id) &&
+                ((s.target_ref === undefined && s.holding_edge_index === undefined) || (0, retention_coverage_1.sourceTarget)(queries, s)) &&
+                (s.holding_edge_index === undefined ||
+                    path
+                        .slice(start, at)
+                        .some((e) => e.edge.index === s.holding_edge_index && (s.target_id === e.from.id || s.target_id === e.to.id))) &&
+                ['snapshot_exact', 'release_correlated'].includes(s.provenance) &&
+                s.verification === 'file-position-and-quote' &&
+                /^[0-9a-f]{64}$/.test(s.source_sha256) &&
+                typeof s.file === 'string' &&
+                (s.display_file === undefined || typeof s.display_file === 'string') &&
+                Number.isSafeInteger(s.line) &&
+                s.line > 0 &&
+                Number.isSafeInteger(s.column) &&
+                s.column > 0 &&
+                typeof s.quote === 'string' &&
+                s.quote.length &&
+                s.quote.length <= 704 &&
+                Array.isArray(s.excerpt));
+            const hit = s.excerpt.find((r) => r.line === s.line);
+            (0, retention_coverage_1.checkSourceContext)(s);
+            check(hit && typeof hit.text === 'string' && hit.text.slice(s.column - 1).startsWith(s.quote));
+            const rows = s.excerpt
+                .filter((r) => Math.abs(r.line - s.line) <= 3)
+                .map((r) => {
+                check(Number.isSafeInteger(r.line) && r.line > 0 && typeof r.text === 'string');
+                if (r.text.length <= 1024)
+                    return { line: r.line, text: r.text };
+                const start = r.line === s.line ? Math.max(0, s.column - 1 - 120) : 0;
+                return {
+                    line: r.line,
+                    text: (start ? '…' : '') + r.text.slice(start, start + 960) + (start + 960 < r.text.length ? '…' : ''),
+                };
+            });
+            return {
+                original: s,
+                excerpt: {
+                    file: s.file,
+                    ...(s.display_file ? { displayFile: s.display_file } : {}),
+                    line: s.line,
+                    sha256: s.source_sha256,
+                    releaseCorrelated: s.provenance === 'release_correlated',
+                    rows,
+                },
+            };
+        };
+        const sources = indices.map((i) => source(i).excerpt);
+        const annotations = step.origin_annotations ?? [];
+        check(Array.isArray(annotations));
+        for (const a of annotations) {
+            check(a &&
+                ['site', 'trigger', 'candidate'].includes(a.role) &&
+                typeof a.text === 'string' &&
+                a.text.trim() &&
+                a.text.length <= 2000 &&
+                Array.isArray(a.source_indices) &&
+                a.source_indices.length);
+            const e = a.role === 'candidate' ? undefined : path.slice(start, at).find((e) => e.edge.index === a.edge_index);
+            check(a.role === 'candidate' ? a.edge_index === undefined : Number.isSafeInteger(a.edge_index) && e);
+            origins.push({
+                role: a.role,
+                text: a.text,
+                ...(e ? { witness: { from: node(e.from), edge: `${e.edge.type}:${e.edge.name}`, to: node(e.to) } } : {}),
+                sources: a.source_indices.map((i) => {
+                    const { original: s, excerpt } = source(i);
+                    check(!e || s.target_id === e.from.id || s.target_id === e.to.id);
+                    const g = s.generated_site;
+                    let generatedFile;
+                    if (g !== undefined) {
+                        const materials = evidence['source_materials'];
+                        const matches = (kind, hash) => /^[a-f0-9]{64}$/.test(hash) &&
+                            materials?.some((m) => m.producer === 'symbolize-snapshot' &&
+                                m.kind === kind &&
+                                m.status === 'resolved' &&
+                                ['snapshot_exact', 'release_correlated'].includes(m.alignment) &&
+                                m.snapshot_sha256 === snap.sha256 &&
+                                m.script_id === g.script_id &&
+                                m.sha256 === hash);
+                        check(g &&
+                            Number.isSafeInteger(g.script_id) &&
+                            Number.isSafeInteger(g.byte_offset) &&
+                            g.byte_offset >= 0 &&
+                            Number.isSafeInteger(g.line) &&
+                            g.line > 0 &&
+                            Number.isSafeInteger(g.column) &&
+                            g.column > 0 &&
+                            typeof g.token === 'string' &&
+                            g.token.trim() &&
+                            g.token.length <= 160 &&
+                            typeof g.map_source === 'string' &&
+                            g.map_source &&
+                            snap.source_scripts?.some((s) => s.script_id === g.script_id && s.filename === g.script) &&
+                            matches('generated-js', g.generated_sha256) &&
+                            matches('sourcemap', g.map_sha256));
+                        generatedFile = materials?.find((m) => m.kind === 'generated-js' &&
+                            m.snapshot_sha256 === snap.sha256 &&
+                            m.script_id === g.script_id &&
+                            m.sha256 === g.generated_sha256 &&
+                            m.status === 'resolved' &&
+                            m.producer === 'symbolize-snapshot')?.file;
+                    }
+                    return {
+                        ...excerpt,
+                        column: s.column,
+                        quote: s.quote,
+                        ...(g
+                            ? {
+                                generated: {
+                                    script: g.script,
+                                    ...(generatedFile ? { file: generatedFile, sha256: g.generated_sha256 } : {}),
+                                    line: g.line,
+                                    column: g.column,
+                                    byteOffset: g.byte_offset,
+                                    token: g.token,
+                                },
+                            }
+                            : {}),
+                    };
+                }),
+            });
+        }
+        return { text: step.text, nodes, edges, sources };
+    });
+    return {
+        snapshotId: snapshots[0].snapshotId,
+        witness: { hash: snap.sha256, path, start, end: at, endpoints: spec.steps.map((s) => s.to_id) },
+        section: { steps, ...(origins.length ? { origins } : {}) },
+    };
+}
+//# sourceMappingURL=memory_retention_path.js.map
+
+/***/ },
+
+/***/ 3946
+(__unused_webpack_module, exports, __webpack_require__) {
+
+"use strict";
+
+var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    var desc = Object.getOwnPropertyDescriptor(m, k);
+    if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+      desc = { enumerable: true, get: function() { return m[k]; } };
+    }
+    Object.defineProperty(o, k2, desc);
+}) : (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    o[k2] = m[k];
+}));
+var __setModuleDefault = (this && this.__setModuleDefault) || (Object.create ? (function(o, v) {
+    Object.defineProperty(o, "default", { enumerable: true, value: v });
+}) : function(o, v) {
+    o["default"] = v;
+});
+var __importStar = (this && this.__importStar) || (function () {
+    var ownKeys = function(o) {
+        ownKeys = Object.getOwnPropertyNames || function (o) {
+            var ar = [];
+            for (var k in o) if (Object.prototype.hasOwnProperty.call(o, k)) ar[ar.length] = k;
+            return ar;
+        };
+        return ownKeys(o);
+    };
+    return function (mod) {
+        if (mod && mod.__esModule) return mod;
+        var result = {};
+        if (mod != null) for (var k = ownKeys(mod), i = 0; i < k.length; i++) if (k[i] !== "default") __createBinding(result, mod, k[i]);
+        __setModuleDefault(result, mod);
+        return result;
+    };
+})();
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.CoreNpmSources = exports.NPM_MATERIALS_DIRECTORY = exports.CORE_NPM_PACKAGES = void 0;
+exports.coreNpmSource = coreNpmSource;
+exports.npmRevision = npmRevision;
+// Copyright 2026 The Lynx Authors. All rights reserved.
+// Licensed under the Apache License Version 2.0.
+const child_process_1 = __webpack_require__(5317);
+const crypto_1 = __webpack_require__(6982);
+const fs = __importStar(__webpack_require__(9896));
+const path = __importStar(__webpack_require__(6928));
+const source_map_js_1 = __webpack_require__(2427);
+const parseLock = (__webpack_require__(2947).load);
+/** Dependency sources belong to their publisher, never to the consuming application. */
+exports.CORE_NPM_PACKAGES = [
+    {
+        name: '@lynx-js/react',
+        repository: 'https://github.com/lynx-family/lynx-stack',
+        directory: 'packages/react',
+        revision: { tag: (version) => `@lynx-js/react@${version}` },
+        tsProjects: ['runtime', 'worklet-runtime', 'components'],
+        compilerInputs: ['typescript', '@tsconfig/node20', '@tsconfig/strictest'],
+    },
+    {
+        name: '@byted-lynx/react',
+        repository: 'https://code.byted.org/lynx/rspeedy',
+        directory: 'packages/react',
+        revision: { tag: (version) => `@byted-lynx/react@${version}` },
+        publishedOriginals: true,
+    },
+    {
+        name: '@hongzhiyuan/preact',
+        repository: 'https://github.com/preactjs/preact',
+        directory: '',
+        revision: { commitPrereleaseOf: 'preact' },
+    },
+];
+exports.NPM_MATERIALS_DIRECTORY = '.lynx-npm-sources';
+const hash = (b) => (0, crypto_1.createHash)('sha256').update(b).digest('hex');
+const exact = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[\da-zA-Z-]+(?:\.[\da-zA-Z-]+)*)?(?:\+[\da-zA-Z-]+(?:\.[\da-zA-Z-]+)*)?$/;
+const safePart = (p) => /^[\w@.+-]+$/.test(p) && p !== '.' && p !== '..' && p !== 'node_modules';
+function coreNpmSource(source, versions, locked) {
+    let parts;
+    try {
+        parts = decodeURIComponent(source).replace(/\\/g, '/').split('/');
+    }
+    catch {
+        return;
+    }
+    const i = parts.lastIndexOf('node_modules');
+    if (i < 0)
+        return;
+    for (const rule of exports.CORE_NPM_PACKAGES) {
+        const name = rule.name.split('/');
+        if (!name.every((p, j) => parts[i + 1 + j] === p))
+            continue;
+        const file = parts.slice(i + name.length + 1);
+        const ext = rule.publishedOriginals ? /\.(?:[cm]?[jt]s|[jt]sx)$/ : /\.(?:[cm]?js|jsx)$/;
+        if (!file.length || !file.every(safePart) || !ext.test(file[file.length - 1]))
+            return;
+        let version = versions?.[rule.name];
+        if (parts[i - 2] === '.pnpm') {
+            const prefix = rule.name.replace('/', '+') + '@';
+            const locator = parts[i - 1];
+            // Peer dependency versions are not the version of the owning package.
+            version = locator.startsWith(prefix) ? locator.slice(prefix.length).split(/[_\(]/, 1)[0] : undefined;
+            if (versions?.[rule.name] && versions[rule.name] !== version)
+                version = undefined;
+        }
+        else {
+            const pins = locked?.(rule.name);
+            if (version && pins?.size && !pins.has(version))
+                version = undefined;
+            else if (!version && pins?.size === 1)
+                version = [...pins][0];
+        }
+        return { rule, version: version && exact.test(version) ? version : undefined, file: file.join('/') };
+    }
+    return;
+}
+function run(command, args, cwd, label) {
+    try {
+        return (0, child_process_1.execFileSync)(command, args, {
+            cwd,
+            stdio: ['ignore', 'pipe', 'pipe'],
+            timeout: 120000,
+            maxBuffer: 32 * 1024 * 1024,
+            env: { ...process.env, GIT_TERMINAL_PROMPT: '0', npm_config_update_notifier: 'false' },
+        });
+    }
+    catch (e) {
+        // npm stderr can contain authenticated locators. Persist the operation and exit status only.
+        const error = e;
+        throw new Error(`${label} failed (${error.code ?? error.status ?? 'unknown'}).`);
+    }
+}
+const message = (e) => (e instanceof Error ? e.message : String(e));
+const json = (file) => JSON.parse(fs.readFileSync(file, 'utf8'));
+const normalizeRepo = (url) => {
+    const normalized = url
+        .replace(/^git\+/, '')
+        .replace(/^git@([\w.-]+):/, 'https://$1/')
+        .replace(/\.git\/?$/, '');
+    return /^[\w.-]+\/[\w.-]+$/.test(normalized) ? `https://github.com/${normalized}` : normalized;
+};
+function requireEvidence(ok, reason) {
+    if (!ok)
+        throw new Error(reason);
+}
+function member(release, file) {
+    return run('tar', ['-xzOf', release.archive, '--', `package/${file}`], release.work, `npm tarball member ${file}`);
+}
+function gitSource(r, repoPath) {
+    const repo = path.join(r.work, 'repo'), file = path.join(repo, repoPath);
+    const bytes = run('git', ['show', `${r.commit}:${repoPath}`], repo, `read npm Git blob ${repoPath}`);
+    requireEvidence(fs.realpathSync(file).startsWith(fs.realpathSync(repo) + path.sep) && fs.readFileSync(file).equals(bytes), 'npm checkout differs from pinned Git blob.');
+    const source = {
+        file,
+        sha256: hash(bytes),
+        tracked: true,
+        displayPath: repoPath,
+        permalink: `${r.repository}/blob/${r.commit}/${repoPath.split('/').map(encodeURIComponent).join('/')}`,
+    };
+    return { bytes, source };
+}
+function upstreamVersion(version) {
+    const match = /^(\d+\.\d+\.\d+)-([a-f0-9]{7,40})$/.exec(version);
+    requireEvidence(match, 'Expected an exact upstream version with a Git commit suffix.');
+    return { base: match[1], prefix: match[2] };
+}
+function checkCommitSuffix(version, commit, gitHead) {
+    requireEvidence(typeof commit === 'string' &&
+        /^[a-f0-9]{40}$/.test(commit) &&
+        commit.startsWith(upstreamVersion(version).prefix) &&
+        (gitHead === undefined || gitHead === commit), 'Upstream commit does not match the npm version suffix or gitHead.');
+}
+function packageIdentity(pkg, rule, version, checkout = false) {
+    const repo = typeof pkg?.repository === 'string' ? { url: pkg.repository } : pkg?.repository;
+    const upstream = checkout && 'commitPrereleaseOf' in rule.revision ? rule.revision.commitPrereleaseOf : undefined;
+    requireEvidence(pkg?.name === (upstream ?? rule.name) &&
+        pkg.version === (upstream ? upstreamVersion(version).base : version) &&
+        ((!checkout && rule.publishedOriginals && pkg.repository === undefined) ||
+            (normalizeRepo(repo?.url ?? '') === rule.repository && (repo?.directory ?? '') === rule.directory)), 'Package name, version or repository directory differs from the allowlist.');
+}
+/** Use exact refs only. An annotated tag's object ID is not the source commit. */
+function npmRevision(tag, listing, gitHead) {
+    const refs = new Map(listing
+        .trim()
+        .split('\n')
+        .map((row) => row.split('\t'))
+        .map(([id, name]) => [name, id]));
+    const tagCommit = refs.get(`${tag}^{}`) ?? refs.get(tag);
+    requireEvidence(gitHead === undefined ||
+        (typeof gitHead === 'string' && /^[0-9a-f]{40}$/.test(gitHead) && (!tagCommit || gitHead === tagCommit)), 'npm gitHead and release tag conflict.');
+    const commit = tagCommit ?? gitHead;
+    requireEvidence(typeof commit === 'string' && /^[0-9a-f]{40}$/.test(commit), 'No exact release tag or gitHead.');
+    return { ref: tagCommit ? tag : commit, commit };
+}
+/** Online only during frontend-prepare. Manifest revalidation reads the same local evidence without fetching. */
+class CoreNpmSources {
+    constructor(outputDirectory, registryOverride) {
+        this.outputDirectory = outputDirectory;
+        this.registryOverride = registryOverride;
+        this.releases = new Map();
+        this.pairs = new Map();
+        this.checked = new Set();
+        this.members = new Map();
+        this.tools = new Map();
+        this.locks = new Map();
+    }
+    identify(source, root, versions) {
+        return coreNpmSource(source, versions, (name) => {
+            const key = JSON.stringify([root, name]);
+            if (!this.locks.has(key)) {
+                const candidates = new Set();
+                try {
+                    const npm = path.join(root, 'package-lock.json'), pnpm = path.join(root, 'pnpm-lock.yaml');
+                    if (fs.existsSync(npm))
+                        for (const [dir, entry] of Object.entries(json(npm).packages ?? {})) {
+                            if (('/' + dir).endsWith(`/node_modules/${name}`))
+                                candidates.add(entry.version);
+                        }
+                    if (fs.existsSync(pnpm)) {
+                        const lock = parseLock(fs.readFileSync(pnpm, 'utf8'));
+                        for (const locator of Object.keys(lock.packages ?? {})) {
+                            const id = locator.replace(/^\//, '');
+                            for (const separator of ['@', '/'])
+                                if (id.startsWith(name + separator)) {
+                                    candidates.add(id.slice(name.length + 1).split(/[_\(]/, 1)[0]);
+                                }
+                        }
+                    }
+                }
+                catch {
+                    candidates.clear();
+                }
+                this.locks.set(key, candidates);
+            }
+            return this.locks.get(key);
+        });
+    }
+    acquire(rule, version) {
+        const spec = `${rule.name}@${version}`;
+        const materials = path.join(this.outputDirectory, exports.NPM_MATERIALS_DIRECTORY);
+        fs.mkdirSync(materials, { recursive: true });
+        const work = fs.mkdtempSync(path.join(materials, 'release-'));
+        const scope = rule.name.split('/')[0];
+        const scoped = this.registryOverride ??
+            run('npm', ['config', 'get', `${scope}:registry`], work, 'npm registry selection')
+                .toString()
+                .trim();
+        const registry = scoped && scoped !== 'undefined' && scoped !== 'null'
+            ? scoped
+            : run('npm', ['config', 'get', 'registry'], work, 'npm registry selection').toString().trim();
+        const uri = new URL(registry);
+        requireEvidence(uri.protocol === 'https:' && !uri.username && !uri.password && !uri.search && !uri.hash, 'Expected an HTTPS npm registry without embedded credentials.');
+        const flags = [
+            `--registry=${registry}`,
+            `--${scope}:registry=${registry}`,
+            '--ignore-scripts',
+            '--fetch-retries=1',
+        ];
+        const data = JSON.parse(run('npm', ['view', spec, 'name', 'version', 'repository', 'gitHead', 'dist.integrity', '--json', ...flags], work, 'npm release metadata').toString());
+        packageIdentity(data, rule, version);
+        const integrity = data['dist.integrity'];
+        requireEvidence(typeof integrity === 'string' && /^sha512-[A-Za-z0-9+/]+={0,2}$/.test(integrity), 'Missing SHA-512 tarball integrity.');
+        const packed = JSON.parse(run('npm', ['pack', spec, '--json', ...flags], work, 'npm pack').toString());
+        const filename = packed?.[0]?.filename;
+        requireEvidence(typeof filename === 'string' && safePart(filename), 'Invalid npm tarball filename.');
+        const archive = path.join(work, filename);
+        requireEvidence(`sha512-${(0, crypto_1.createHash)('sha512').update(fs.readFileSync(archive)).digest('base64')}` === integrity, 'npm tarball integrity mismatch.');
+        const receipt = { work, registry, archive, integrity };
+        const published = JSON.parse(member(receipt, 'package.json').toString());
+        packageIdentity(published, rule, version);
+        requireEvidence((data.repository === undefined) === (published.repository === undefined), 'npm repository metadata conflicts with tarball.');
+        if (rule.publishedOriginals && published.repository === undefined) {
+            // With no publisher repository, a gitHead alone cannot identify a repository or justify a Git link.
+            return { ...receipt, source: 'tarball', ...(data.gitHead ? { gitHead: data.gitHead } : {}) };
+        }
+        const release = {
+            ...receipt,
+            repository: rule.repository,
+            ref: '',
+            commit: '',
+            builds: {},
+        };
+        if ('tag' in rule.revision) {
+            const tag = `refs/tags/${rule.revision.tag(version)}`;
+            const remote = run('git', ['ls-remote', '--tags', rule.repository, tag, `${tag}^{}`], work, 'npm release tag lookup');
+            Object.assign(release, npmRevision(tag, remote.toString(), data.gitHead));
+        }
+        else {
+            const { prefix } = upstreamVersion(version);
+            const url = `https://api.github.com/repos${new URL(rule.repository).pathname}/commits/${prefix}`;
+            const { sha } = JSON.parse(run('curl', ['-fsS', '--max-time', '30', url], work, 'resolve upstream commit').toString());
+            checkCommitSuffix(version, sha, data.gitHead);
+            checkCommitSuffix(version, sha, published.gitHead);
+            release.ref = release.commit = sha;
+        }
+        const repo = path.join(work, 'repo');
+        run('git', ['init', '-q', repo], work, 'initialize npm source checkout');
+        run('git', ['remote', 'add', 'origin', rule.repository], repo, 'set allowlisted npm remote');
+        run('git', ['fetch', '-q', '--depth=1', '--no-tags', 'origin', release.ref], repo, 'fetch pinned npm revision');
+        run('git', ['checkout', '-q', '--detach', 'FETCH_HEAD'], repo, 'checkout npm source');
+        requireEvidence(run('git', ['rev-parse', 'HEAD'], repo, 'npm commit check').toString().trim() === release.commit, 'Fetched npm revision does not match release.');
+        packageIdentity(json(path.join(repo, rule.directory, 'package.json')), rule, version, true);
+        return release;
+    }
+    build(rule, r, project) {
+        const recorded = r.builds[project];
+        if (recorded) {
+            if ('error' in recorded)
+                throw new Error(recorded.error);
+            return;
+        }
+        requireEvidence(this.outputDirectory, 'No saved npm compiler reproduction.');
+        const repo = path.join(r.work, 'repo');
+        try {
+            let tool = this.tools.get(r.work);
+            if (!tool) {
+                try {
+                    const lock = parseLock(fs.readFileSync(path.join(repo, 'pnpm-lock.yaml'), 'utf8')).importers?.['.']
+                        ?.devDependencies;
+                    requireEvidence(rule.compilerInputs?.length, 'No allowlisted npm compiler inputs.');
+                    const pins = rule.compilerInputs.map((name) => {
+                        const v = lock?.[name]?.version;
+                        requireEvidence(typeof v === 'string' && exact.test(v), `Missing exact compiler input: ${name}.`);
+                        return `${name}@${v}`;
+                    });
+                    run('npm', [
+                        'install',
+                        '--ignore-scripts',
+                        '--no-save',
+                        '--no-audit',
+                        '--no-fund',
+                        '--no-package-lock',
+                        `--registry=${r.registry}`,
+                        '--prefix',
+                        r.work,
+                        ...pins,
+                    ], r.work, 'install locked compiler inputs');
+                    const installed = json(path.join(r.work, 'node_modules/typescript/package.json')).version;
+                    requireEvidence(typeof installed === 'string' && installed === lock?.['typescript']?.version, 'Installed compiler differs from the release lock.');
+                    tool = installed;
+                }
+                catch (e) {
+                    tool = { error: message(e) };
+                }
+                this.tools.set(r.work, tool);
+            }
+            if (typeof tool !== 'string')
+                throw new Error(tool.error);
+            // A pre-existing lib directory or incremental build cannot witness an independent emit.
+            requireEvidence(!fs.existsSync(path.join(repo, rule.directory, project, 'lib')), 'npm compiler output directory already exists.');
+            run(process.execPath, [
+                path.join(r.work, 'node_modules/typescript/bin/tsc'),
+                '-p',
+                `${rule.directory}/${project}/tsconfig.json`,
+                '--noCheck',
+                '--tsBuildInfoFile',
+                path.join(r.work, `${project}.tsbuildinfo`),
+            ], repo, `reproduce npm ${project} output`);
+            r.builds[project] = { compiler: tool };
+        }
+        catch (e) {
+            r.builds[project] = { error: message(e) };
+            throw e;
+        }
+    }
+    pair(ref, r, js) {
+        const { rule, file, version } = ref;
+        const spec = `${rule.name}@${version}`, repo = path.join(r.work, 'repo');
+        const writeMember = (relative, bytes) => {
+            const target = path.join(r.work, 'files', relative);
+            if (this.outputDirectory && !fs.existsSync(target)) {
+                fs.mkdirSync(path.dirname(target), { recursive: true });
+                fs.writeFileSync(target, bytes, { flag: 'wx' });
+            }
+            requireEvidence(fs.readFileSync(target).equals(bytes), `Cached npm file differs from tarball: ${relative}`);
+            return target;
+        };
+        const directive = /\/\/[#@][ \t]*sourceMappingURL=([^\s]+)\s*$/.exec(js.toString())?.[1];
+        const mapRel = path.posix.join(path.posix.dirname(file), directive ?? path.posix.basename(file) + '.map');
+        requireEvidence((!directive || directive.split('/').every(safePart)) && mapRel.endsWith('.map'), 'Unsupported npm map locator.');
+        if (rule.publishedOriginals && !directive) {
+            if (!this.members.has(r.archive)) {
+                const list = run('tar', ['-tzf', r.archive], r.work, 'list npm tarball members').toString().split('\n');
+                this.members.set(r.archive, new Set(list));
+            }
+            if (!this.members.get(r.archive).has(`package/${mapRel}`)) {
+                if ('source' in r)
+                    return {
+                        source: { file: writeMember(file, js), sha256: hash(js), displayPath: `${spec}/${file}` },
+                        stop: 'Verified published npm source; this release declares no Git repository.',
+                    };
+                const { bytes, source } = gitSource(r, path.posix.join(rule.directory, file));
+                requireEvidence(js.equals(bytes), 'Published npm source differs from the pinned Git blob.');
+                return { source };
+            }
+        }
+        requireEvidence(!('source' in r), 'No verified npm repository for the package source map.');
+        const script = writeMember(file, js);
+        const mapBytes = member(r, mapRel), map = writeMember(mapRel, mapBytes), raw = JSON.parse(mapBytes.toString());
+        requireEvidence(Number(raw.version) === 3 && typeof raw.mappings === 'string' && raw.mappings, 'Invalid npm source map.');
+        // Some releases ship the same module under two names and share the explicitly referenced map.
+        requireEvidence(typeof raw.file === 'string' && safePart(raw.file), 'Invalid npm map.file.');
+        const mappedScript = path.posix.join(path.posix.dirname(mapRel), raw.file);
+        if (mappedScript !== file) {
+            requireEvidence(directive && /\.(?:[cm]?js|jsx)$/.test(raw.file) && member(r, mappedScript).equals(js), 'Mismatched npm map.file without a byte-identical published alias.');
+        }
+        const consumer = new source_map_js_1.SourceMapConsumer(raw);
+        consumer.eachMapping(() => { });
+        const sources = Object.create(null);
+        const project = file.split('/')[0];
+        let reproduced = false;
+        for (const src of consumer.sources) {
+            requireEvidence(!/[:\\%?#]/.test(src) && !path.posix.isAbsolute(src), 'Non-local original in npm map.');
+            const rel = path.posix.normalize(path.posix.join(path.posix.dirname(mapRel), src));
+            requireEvidence(rel.split('/').every(safePart), 'npm source escapes its repository directory.');
+            const { bytes: committed, source } = gitSource(r, path.posix.join(rule.directory, rel));
+            const embedded = consumer.sourceContentFor(src, true);
+            if (embedded != null)
+                requireEvidence(committed.equals(Buffer.from(embedded)), 'npm original differs from sourcesContent.');
+            else if (!reproduced) {
+                requireEvidence(rule.tsProjects?.includes(project) && file.startsWith(`${project}/lib/`), 'Missing sourcesContent and no allowlisted compiler project.');
+                this.build(rule, r, project);
+                requireEvidence(fs.readFileSync(path.join(repo, rule.directory, file)).equals(js) &&
+                    fs.readFileSync(path.join(repo, rule.directory, mapRel)).equals(mapBytes), 'npm compiler did not reproduce both JS and map bytes.');
+                reproduced = true;
+            }
+            sources[src] = source;
+        }
+        const sha256 = hash(js);
+        return {
+            source: { file: script, sha256, displayPath: `${spec}/${file}` },
+            layer: { script, scriptSha256: sha256, map, mapSha256: hash(mapBytes), sources },
+        };
+    }
+    lookup(ref, content, records) {
+        if (!ref.version)
+            return { error: 'Allowlisted npm package has no unambiguous exact version.' };
+        if (content == null)
+            return { error: 'Missing sourcesContent for the npm package input.' };
+        const spec = `${ref.rule.name}@${ref.version}`;
+        const mismatch = ref.rule.publishedOriginals
+            ? 'npm tarball file differs from bundle sourcesContent.'
+            : 'npm tarball JS differs from bundle sourcesContent.';
+        try {
+            let r = records[spec] ?? this.releases.get(spec);
+            if (!r) {
+                requireEvidence(this.outputDirectory, 'No saved allowlisted npm release.');
+                try {
+                    r = this.acquire(ref.rule, ref.version);
+                }
+                catch (e) {
+                    r = { error: message(e) };
+                }
+                this.releases.set(spec, r);
+            }
+            records[spec] = r;
+            if ('error' in r)
+                return r;
+            const releaseKey = JSON.stringify([
+                spec,
+                r.work,
+                r.archive,
+                'source' in r ? r.source : [r.repository, r.ref, r.commit],
+                r.integrity,
+            ]);
+            if (!this.checked.has(releaseKey)) {
+                requireEvidence(`sha512-${(0, crypto_1.createHash)('sha512').update(fs.readFileSync(r.archive)).digest('base64')}` === r.integrity, 'npm tarball integrity mismatch.');
+                const published = JSON.parse(member(r, 'package.json').toString());
+                packageIdentity(published, ref.rule, ref.version);
+                if ('source' in r) {
+                    requireEvidence(r.source === 'tarball' && ref.rule.publishedOriginals && published.repository === undefined, 'Invalid archive-only npm release.');
+                }
+                else {
+                    const repo = path.join(r.work, 'repo');
+                    const revision = ref.rule.revision;
+                    requireEvidence(published.repository !== undefined &&
+                        r.repository === ref.rule.repository &&
+                        /^[0-9a-f]{40}$/.test(r.commit) &&
+                        (r.ref === r.commit || ('tag' in revision && r.ref === `refs/tags/${revision.tag(ref.version)}`)) &&
+                        normalizeRepo(run('git', ['remote', 'get-url', 'origin'], repo, 'npm remote check').toString().trim()) ===
+                            ref.rule.repository, 'Saved npm checkout is not the allowlisted release.');
+                    if ('commitPrereleaseOf' in revision)
+                        checkCommitSuffix(ref.version, r.commit, published.gitHead);
+                    packageIdentity(JSON.parse(run('git', ['show', `${r.commit}:${path.posix.join(ref.rule.directory, 'package.json')}`], repo, 'npm Git package identity').toString()), ref.rule, ref.version, true);
+                    requireEvidence(run('git', ['rev-parse', 'HEAD'], path.join(r.work, 'repo'), 'npm commit check').toString().trim() ===
+                        r.commit, 'npm commit changed.');
+                }
+                this.checked.add(releaseKey);
+            }
+            const key = JSON.stringify([releaseKey, ref.file]);
+            let pair = this.pairs.get(key);
+            if (!pair) {
+                const js = member(r, ref.file);
+                // A different bundle can have a different build of the same name/version. Never cache this decision by path.
+                if (!js.equals(Buffer.from(content)))
+                    return { error: mismatch };
+                try {
+                    pair = this.pair(ref, r, js);
+                }
+                catch (e) {
+                    pair = { error: message(e) };
+                }
+                this.pairs.set(key, pair);
+            }
+            if (!('error' in pair) && pair.source.sha256 !== hash(content))
+                return { error: mismatch };
+            return pair;
+        }
+        catch (e) {
+            return { error: message(e) };
+        }
+    }
+}
+exports.CoreNpmSources = CoreNpmSources;
+//# sourceMappingURL=npm_source_packages.js.map
+
+/***/ },
+
+/***/ 6640
+(__unused_webpack_module, exports) {
+
+"use strict";
+
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.OriginalPositions = void 0;
+/** A GLB lookup picks one of tied segments. Keep only what all of them agree on. */
+class OriginalPositions {
+    constructor(consumer) {
+        this.consumer = consumer;
+        this.ranges = new Map();
+        this.columns = new Map();
+        let previous;
+        let range;
+        consumer.eachMapping((item) => {
+            let columns = this.columns.get(item.generatedLine);
+            if (!columns)
+                this.columns.set(item.generatedLine, (columns = []));
+            if (columns[columns.length - 1] !== item.generatedColumn)
+                columns.push(item.generatedColumn);
+            if (previous &&
+                item.generatedLine === previous.generatedLine &&
+                item.generatedColumn === previous.generatedColumn) {
+                if (!range) {
+                    range = {
+                        start: item.generatedColumn,
+                        end: Infinity,
+                        source: previous.source,
+                        line: previous.originalLine,
+                        column: previous.originalColumn,
+                    };
+                    const ranges = this.ranges.get(item.generatedLine) ?? [];
+                    ranges.push(range);
+                    this.ranges.set(item.generatedLine, ranges);
+                }
+                if (range.source !== item.source || range.line !== item.originalLine)
+                    range.source = null;
+                if (range.column !== item.originalColumn)
+                    range.column = null;
+            }
+            else {
+                if (range && item.generatedLine === previous.generatedLine)
+                    range.end = item.generatedColumn;
+                range = undefined;
+            }
+            previous = item;
+        });
+    }
+    lookup(position) {
+        const ranges = this.ranges.get(position.line);
+        if (ranges) {
+            let low = 0, high = ranges.length;
+            while (low < high) {
+                const mid = Math.floor((low + high) / 2);
+                if (ranges[mid].start <= position.column)
+                    low = mid + 1;
+                else
+                    high = mid;
+            }
+            const range = ranges[low - 1];
+            if (range && position.column < range.end) {
+                if (!range.source || !range.line)
+                    throw new Error('Overlapping map segments do not identify one original file and line.');
+                return { source: range.source, line: range.line, column: range.column, segment: range.start };
+            }
+        }
+        const original = this.consumer.originalPositionFor(position);
+        if (!original.source || original.line == null || original.column == null)
+            throw new Error('No source mapping for this position.');
+        const columns = this.columns.get(position.line);
+        let low = 0, high = columns.length;
+        while (low < high) {
+            const mid = Math.floor((low + high) / 2);
+            if (columns[mid] <= position.column)
+                low = mid + 1;
+            else
+                high = mid;
+        }
+        return { ...original, segment: columns[low - 1] };
+    }
+}
+exports.OriginalPositions = OriginalPositions;
+//# sourceMappingURL=original_position.js.map
+
+/***/ },
+
+/***/ 47
+(module) {
+
+"use strict";
+// Copyright 2026 The Lynx Authors. All rights reserved.
+// Licensed under the Apache License Version 2.0.
+
+// The capture may belong to a sibling instance. Its timing, process and VM
+// generation decide whether it can witness the target slot while it was live.
+function livePageCaptures(trace, ctx, hash) {
+    const pages = trace.pages.filter((p) => p.instanceId === ctx.instanceId && p.btsVmId === ctx.vmId);
+    const vms = trace.vms.filter((v) => v.id === ctx.vmId && v.kind === 'bts');
+    if (pages.length !== 1 || vms.length !== 1)
+        return [];
+    const [page] = pages, [vm] = vms;
+    const upid = (p) => p.processUpid ?? p.resourceProcessUpid;
+    const sameVm = (p) => p &&
+        vm &&
+        p.btsVmId === vm.id &&
+        p.btsVmGeneration === vm.generation &&
+        !!vm.ptr &&
+        p.btsVmPtr === vm.ptr &&
+        Number.isSafeInteger(upid(page)) &&
+        upid(page) >= 0 &&
+        upid(p) === upid(page);
+    if (!sameVm(page) ||
+        page.btsSlot !== ctx.slotId ||
+        !Number.isFinite(page.btsCreateTsMs) ||
+        !Number.isFinite(page.btsDestroyTsMs) ||
+        page.btsDestroyTsMs <= page.btsCreateTsMs)
+        return [];
+    const post = ctx.snapshots.find((s) => s.sha256 === hash)?.captureTsMs;
+    if (!Number.isFinite(post) ||
+        post < page.btsDestroyTsMs ||
+        trace.pages.some((p) => p !== page &&
+            sameVm(p) &&
+            p.btsSlot === ctx.slotId &&
+            (!Number.isFinite(p.btsCreateTsMs) || p.btsCreateTsMs <= post) &&
+            (!Number.isFinite(p.btsDestroyTsMs) || p.btsDestroyTsMs > page.btsCreateTsMs)))
+        return [];
+    return trace.snapshots
+        .filter((s) => {
+        const t = s.captureTsMs, owners = trace.pages.filter((p) => p.instanceId === s.instanceId && sameVm(p));
+        return (['bts_instance', 'bts_residual'].includes(s.kind) &&
+            s.integrity === 'complete' &&
+            !s.identityError &&
+            s.assignedVmId === vm.id &&
+            owners.length === 1 &&
+            owners[0].btsSlot === s.slotId &&
+            t >= page.btsCreateTsMs &&
+            t < page.btsDestroyTsMs &&
+            t >= vm.createTsMs &&
+            (vm.destroyTsMs == null ? !vm.destroyed : t < vm.destroyTsMs));
+    })
+        .sort((a, b) => a.captureTsMs - b.captureTsMs || a.sliceId - b.sliceId);
+}
+// Only selections corroborated for this exact capture, not every supplied build.
+function traceSourceBindings(trace, ctx, hash) {
+    const sid = ctx?.snapshots?.find((s) => s.sha256 === hash)?.snapshotId, sources = trace?.frontendSources;
+    const saved = sources?.snapshots?.[sid];
+    if (!saved || saved.sha256 !== hash)
+        return [];
+    const result = [];
+    for (const [id, b] of Object.entries(saved.locations?.bindings || {})) {
+        if (!b.selected)
+            continue;
+        const a = sources.artifacts?.find((a) => a.projectId === b.selected.projectId && a.script === b.selected.script);
+        if (!a ||
+            !(saved.locations.runtimeMatches?.[id]?.selected === a.script ||
+                a.snapshotBindings?.some((x) => x.sha256 === hash && x.scriptId === Number(id) && x.filename === b.script)))
+            continue;
+        const p = sources.projects?.find((p) => p.id === a.projectId);
+        const decision = trace.sourcePreparation?.[p?.lynx ? 'lynx' : 'frontend'];
+        const release = decision?.state === 'prepared' &&
+            decision.binding?.state === 'verified' &&
+            decision.binding.snapshotSha256s?.includes(hash) &&
+            (p?.lynx
+                ? /^[0-9a-f]{40}$/.test(p.commit) &&
+                    p.lynx.selection?.kind === 'version' &&
+                    !!p.origin?.ref &&
+                    p.lynx.selection.ref === p.origin.ref &&
+                    !!p.lynx.platform
+                : /^gecko:\/\/.+\/\d+$/.test(p?.artifactOrigin?.locator || ''));
+        result.push({
+            script_id: Number(id),
+            generated_sha256: a.scriptSha256,
+            ...(a.mapSha256 ? { map_sha256: a.mapSha256 } : {}),
+            ...(release ? { release_project: p.id } : {}),
+        });
+    }
+    return result.sort((a, b) => a.script_id - b.script_id);
+}
+function checkSourceHandoff(evidence, snap, scan, expected) {
+    const fail = (msg) => {
+        throw new Error(`Source handoff: ${msg}; retain the symbolized draft's source_materials, or rerun symbolize-snapshot.js on the merged queries before finalizing`);
+    };
+    const bindings = scan?.source_bindings;
+    if (bindings === undefined && (expected?.length || (scan?.trace_sha256 && snap.source_scripts?.length)))
+        fail('missing capture-specific binding inventory; rerun scan-page-objects with the preliminary Trace');
+    if (bindings === undefined)
+        return;
+    if (!Array.isArray(bindings) ||
+        (expected &&
+            (bindings.length !== expected.length ||
+                expected.some((b) => !bindings.some((x) => x?.script_id === b.script_id &&
+                    x.generated_sha256 === b.generated_sha256 &&
+                    x.map_sha256 === b.map_sha256 &&
+                    x.release_project === b.release_project)))))
+        fail('binding inventory differs from Trace selections');
+    const materials = evidence.source_materials || [];
+    for (const b of bindings) {
+        const has = (kind, sha) => materials.some((m) => m.kind === kind &&
+            m.status === 'resolved' &&
+            m.producer === 'symbolize-snapshot' &&
+            m.snapshot_sha256 === snap.sha256 &&
+            m.script_id === b.script_id &&
+            m.sha256 === sha &&
+            (kind !== 'generated-js' ||
+                (m.preflight?.status === 'matched' &&
+                    m.preflight.confidence === 'high' &&
+                    m.preflight.script_id === b.script_id &&
+                    m.preflight.generated_sha256 === sha &&
+                    m.preflight.snapshot_sha256 === snap.sha256)));
+        if (!Number.isSafeInteger(b?.script_id) ||
+            !/^[a-f0-9]{64}$/.test(b.generated_sha256) ||
+            !has('generated-js', b.generated_sha256) ||
+            (b.map_sha256 && !has('sourcemap', b.map_sha256)))
+            fail(`missing verified JS/map materials for script ${b?.script_id} in ${snap.sha256}`);
+    }
+}
+// Validate coverage against the discovery inventory, not a list reverse-engineered
+// from the final prose. A named object on one path doesn't cover a different role.
+function checkPageObjectReview(evidence, finding, witnesses, trace) {
+    const ctx = evidence.residual_context;
+    if (ctx?.kind !== 'bts_residual' || !witnesses.length)
+        return;
+    const fail = (msg) => {
+        throw new Error(`Invalid page-object review for ${finding.id}: ${msg}`);
+    };
+    const hash = witnesses[0].hash, index = evidence.snapshots.findIndex((s) => s.sha256 === hash);
+    const ref = `/snapshots/${index}/page_object_search`, scan = evidence.snapshots[index]?.page_object_search, review = finding.page_object_review;
+    if (!scan ||
+        scan.version !== 1 ||
+        scan.snapshot_sha256 !== hash ||
+        scan.instance_id !== ctx.instanceId ||
+        scan.vm_id !== ctx.vmId ||
+        scan.slot_id !== ctx.slotId ||
+        (scan.trace_sha256 !== null && !/^[a-f0-9]{64}$/.test(scan.trace_sha256)) ||
+        !Array.isArray(scan.live_captures) ||
+        !Array.isArray(scan.candidates) ||
+        !finding.evidence_refs.includes(ref))
+        fail(`run scan-page-objects.js before selecting downstream targets and cite ${ref}`);
+    const peerIds = new Set(), liveRefs = new Map();
+    checkSourceHandoff(evidence, evidence.snapshots[index], scan, trace && traceSourceBindings(trace, ctx, hash));
+    for (const [pi, p] of scan.live_captures.entries()) {
+        if (typeof p.snapshot_id !== 'string' ||
+            peerIds.has(p.snapshot_id) ||
+            !/^[a-f0-9]{64}$/.test(p.sha256) ||
+            !Number.isFinite(p.capture_ts_ms) ||
+            !['inspected', 'unavailable'].includes(p.status) ||
+            (p.status === 'unavailable' ? !p.reason?.trim() : !Array.isArray(p.handles)))
+            fail('invalid live capture inventory');
+        peerIds.add(p.snapshot_id);
+        for (const [hi, h] of (p.handles ?? []).entries()) {
+            if (p.status !== 'inspected' ||
+                !Number.isSafeInteger(h.id) ||
+                h.id < 0 ||
+                !Number.isSafeInteger(h.ord) ||
+                h.ord < 0 ||
+                !Number.isSafeInteger(h.edge_index) ||
+                h.edge_index < 0 ||
+                typeof h.name !== 'string' ||
+                !(h.name.endsWith(` [slot=${ctx.slotId}]`) || h.name.endsWith(` [holder slot=${ctx.slotId}]`)) ||
+                !Array.isArray(h.common_properties))
+                fail('invalid target-slot live handle');
+            const key = `${h.id}:${h.name.replace(/ \[(?:holder )?slot=\d+\]$/, '')}`;
+            if (!liveRefs.has(key))
+                liveRefs.set(key, new Set());
+            liveRefs.get(key).add(`${ref}/live_captures/${pi}/handles/${hi}`);
+        }
+    }
+    if (trace) {
+        const rows = livePageCaptures(trace, ctx, hash);
+        if (!scan.trace_sha256 ||
+            (trace.artifacts?.trace?.sha256 && scan.trace_sha256 !== trace.artifacts.trace.sha256) ||
+            rows.length !== peerIds.size ||
+            rows.some((s) => !scan.live_captures.some((p) => p.snapshot_id === s.snapshotId && p.sha256 === s.sha256 && p.capture_ts_ms === s.captureTsMs)))
+            fail('live capture inventory does not match this Trace and page lifetime');
+    }
+    if (!Array.isArray(review?.candidates))
+        fail('supply page_object_review.candidates even if the conclusion names only a dispatcher or business object');
+    const reviews = new Map(review.candidates.map((r) => [r?.id, r]));
+    if (reviews.size !== review.candidates.length)
+        fail('duplicate candidate decision');
+    const endpoints = new Map();
+    for (const s of witnesses) {
+        const start = s.path[s.start].from, ends = new Set(s.endpoints);
+        endpoints.set(start.id, start.ord);
+        for (const e of s.path.slice(s.start, s.end))
+            if (ends.has(e.to.id))
+                endpoints.set(e.to.id, e.to.ord);
+    }
+    const holder = witnesses[0].path[witnesses[0].start].from.id, seen = new Set(), needsGap = [];
+    let identified = false;
+    for (const c of scan.candidates) {
+        const { id, ord } = c;
+        if (!Number.isSafeInteger(id) ||
+            id < 0 ||
+            seen.has(id) ||
+            !Number.isSafeInteger(ord) ||
+            ord < 0 ||
+            ord >= evidence.snapshots[index].node_count ||
+            !c.name?.endsWith(` [slot=${ctx.slotId}]`) ||
+            typeof c.rooted !== 'boolean' ||
+            !Array.isArray(c.dominators) ||
+            c.dominators.some((d) => !Number.isSafeInteger(d) || d < 0) ||
+            (c.rooted ? !c.dominators.length : !!c.dominators.length))
+            fail('invalid or duplicate measured target-slot candidate');
+        seen.add(id);
+        const row = reviews.get(id);
+        if (!row)
+            fail(`review lifecycle candidate @${id} independently of byte rank`);
+        const m = /^\/analysis\/observations\/(\d+)$/.exec(row.identity_ref);
+        const obs = m && evidence.analysis?.observations?.[+m[1]];
+        if (!['page', 'other', 'unresolved'].includes(row.role) ||
+            !obs ||
+            obs.kind !== 'page-identity' ||
+            obs.node_id !== id ||
+            obs.snapshot_sha256 !== hash ||
+            !obs.source?.trim() ||
+            !obs.excerpt?.trim() ||
+            !finding.evidence_refs.includes(row.identity_ref))
+            fail(`bind @${id} to its own page-identity observation and explain the role`);
+        const pointer = /^\/queries\/(\d+)\/samples\/(\d+)\/(node|(?:path|paths\/(\d+))\/(\d+)\/(from|to))$/.exec(obs.node_ref);
+        const sample = pointer && evidence.queries?.[+pointer[1]]?.samples?.[+pointer[2]];
+        const record = sample &&
+            (pointer[3] === 'node'
+                ? sample.node
+                : (pointer[4] === undefined ? sample.path : sample.paths?.[+pointer[4]])?.[+pointer[5]]?.[pointer[6]]);
+        if (sample?.snapshot_sha256 !== hash ||
+            record?.id !== id ||
+            record?.ord !== ord ||
+            record.name !== c.name ||
+            record.type !== 'object')
+            fail(`page-identity observation for @${id} needs a measured node_ref in this capture (an existing path endpoint is valid)`);
+        const options = liveRefs.get(`${id}:${c.name.replace(/ \[slot=\d+\]$/, '')}`);
+        if (options ? !options.has(obs.live_ref) : obs.live_ref !== undefined)
+            fail(`review the measured live handle for @${id} in its page-identity observation: ${options ? [...options].join(', ') : 'no matching live handle'}`);
+        if (row.role === 'page') {
+            identified = true;
+            if (c.rooted && (id === holder || c.dominators.includes(holder))) {
+                if (endpoints.get(id) !== ord)
+                    fail(`verified exited page @${id} requires a visible main or downstream step endpoint; add its measured path`);
+            }
+            else
+                needsGap.push(id);
+        }
+        else if (row.role === 'unresolved')
+            needsGap.push(id);
+    }
+    if (review.candidates.length !== seen.size)
+        fail('review names a candidate outside the scan; supplement the scan with --candidates');
+    if (!identified || needsGap.length) {
+        const gap = review.gap, ids = new Set(typeof gap === 'string' ? [...gap.matchAll(/@(\d+)/g)].map((m) => Number(m[1])) : []);
+        if (typeof gap !== 'string' ||
+            !gap.trim() ||
+            !finding.limitations.includes(gap) ||
+            needsGap.some((id) => !ids.has(id)))
+            fail('record the search limits, unverified pages or pages with other roots in a visible limitation; absence from a slice is not collection');
+    }
+}
+module.exports = { livePageCaptures, checkPageObjectReview, traceSourceBindings, checkSourceHandoff };
+//# sourceMappingURL=page_object_review.js.map
+
+/***/ },
+
+/***/ 8249
+(module, __unused_webpack_exports, __webpack_require__) {
+
+"use strict";
+
+const fs = __webpack_require__(3024);
+const path = __webpack_require__(6760);
+const crypto = __webpack_require__(7598);
+const { execFileSync } = __webpack_require__(1421);
+const { pathToFileURL } = __webpack_require__(3136);
+const { safeSourceUrl } = __webpack_require__(3067);
+const digest = (bytes) => crypto.createHash('sha256').update(bytes).digest('hex');
+const escape = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+const git = (dir, ...args) => execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+const canonical = (url) => {
+    const value = url
+        .replace(/^git@([^/:]+):/, 'https://$1/')
+        .replace(/^ssh:\/\/git@([^/:]+)(?::22)?\//, 'https://$1/')
+        .replace(/(?:\.git)?\/?$/, '');
+    if (!/^https?:\/\//i.test(value))
+        return value;
+    const repo = new URL(value);
+    repo.username = repo.password = repo.search = repo.hash = '';
+    return repo.href.replace(/\/$/, '');
+};
+const pageHead = '<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'"><meta name="viewport" content="width=device-width,initial-scale=1"><style>body{font:14px/1.5 ui-monospace,monospace;margin:1rem}h1{font:600 1rem system-ui;overflow-wrap:anywhere}.line{white-space:pre-wrap;overflow-wrap:anywhere;scroll-margin-top:20vh}.line:before{content:attr(data-line);display:inline-block;min-width:4em;color:#64748b}.line:target{background:#fff1b8;font-weight:600}</style>';
+// Render escaped, inert text. Browser file:// viewers do not implement #L42 for raw JS.
+function writeSourcePage(dir, name, bytes, sha) {
+    const rel = `report-sources/${sha}.html`;
+    fs.mkdirSync(path.join(dir, 'report-sources'), { recursive: true });
+    const rows = bytes.toString('utf8').split(/\r\n|[\n\r\u2028\u2029]/u);
+    fs.writeFileSync(path.join(dir, rel), pageHead +
+        `<title>${escape(name)}</title><h1>${escape(name)}</h1>` +
+        rows.map((s, i) => `<div class="line" id="L${i + 1}" data-line="${i + 1}">${escape(s)}</div>`).join('\n'));
+    return rel;
+}
+// A child may be supplied as arbitrary HTML. Copy only its explicitly linked,
+// inert source pages; never trust an arbitrary HTML sibling as a popup target.
+function copyReportSourcePages(links, from, to, optional = false) {
+    if (path.resolve(from) === path.resolve(to))
+        return;
+    const seen = new Set();
+    for (const link of links) {
+        const rel = /^report-sources\/[a-f0-9]{64}\.html(?=#|$)/.exec(link)?.[0];
+        if (!rel)
+            continue;
+        if (seen.has(rel))
+            continue;
+        seen.add(rel);
+        const input = path.join(from, rel);
+        if (optional && !fs.existsSync(input))
+            continue;
+        const page = fs.readFileSync(input, 'utf8');
+        if (!page.startsWith(pageHead) ||
+            /<(?!\/?(?:title|h1)>|div class="line" id="L[1-9]\d*" data-line="[1-9]\d*">|\/div>)/.test(page.slice(pageHead.length)))
+            throw new Error(`Invalid report source page: ${rel}`);
+        fs.mkdirSync(path.join(to, 'report-sources'), { recursive: true });
+        fs.writeFileSync(path.join(to, rel), page);
+    }
+}
+/** One resolver per report. A Git URL requires the committed blob to match the evidence bytes. */
+function reportSourceFiles(outputDir = '', projects = [], saved = {}) {
+    const files = new Map(), repos = new Map(), pages = new Map();
+    function repository(file, bytes) {
+        const dir = path.dirname(file);
+        try {
+            if (!repos.has(dir)) {
+                let repo;
+                try {
+                    const root = git(dir, 'rev-parse', '--show-toplevel');
+                    const project = projects.find((p) => p.root === root && p.origin?.kind === 'git');
+                    const url = canonical(git(root, 'remote', 'get-url', 'origin'));
+                    if (project && canonical(project.origin.url) !== url)
+                        return;
+                    const commit = project?.commit || git(root, 'rev-parse', 'HEAD');
+                    const template = project?.origin.linkTemplate ??
+                        (/^https:\/\/(?:github\.com|code\.byted\.org)\//.test(url)
+                            ? '{repo}/blob/{commit}/{path}#L{line}'
+                            : /^https:\/\/[^/]*gitlab[^/]*\//.test(url)
+                                ? '{repo}/-/blob/{commit}/{path}#L{line}'
+                                : null);
+                    if (template && /^[a-f0-9]{40,64}$/.test(commit))
+                        repo = { root, url, commit, template, ref: project?.origin.ref };
+                }
+                catch {
+                    /* extracted or untracked source */
+                }
+                repos.set(dir, repo);
+            }
+            const r = repos.get(dir);
+            if (!r)
+                return;
+            const relative = path.relative(r.root, file).split(path.sep).join('/');
+            const blob = git(r.root, 'rev-parse', '--verify', `${r.commit}:${relative}`);
+            const actual = crypto
+                .createHash(blob.length === 64 ? 'sha256' : 'sha1')
+                .update(`blob ${bytes.length}\0`)
+                .update(bytes)
+                .digest('hex');
+            if (actual !== blob)
+                return;
+            const link = r.template.replace(/\{(repo|commit|ref|path)\}/g, (_, key) => ({
+                repo: r.url,
+                commit: r.commit,
+                ref: encodeURIComponent(r.ref || r.commit),
+                path: relative.split('/').map(encodeURIComponent).join('/'),
+            })[key]);
+            return safeSourceUrl(link) ? link : undefined;
+        }
+        catch {
+            return undefined;
+        }
+    }
+    function localPage(name, bytes, hash) {
+        if (!outputDir)
+            return undefined;
+        if (!pages.has(hash))
+            pages.set(hash, writeSourcePage(outputDir, name, bytes, hash));
+        return pages.get(hash) + '#L{line}';
+    }
+    function target(file, sha = '', name = '', permalink = '') {
+        if (!file || !path.isAbsolute(file))
+            return undefined;
+        if (permalink && !safeSourceUrl(permalink))
+            permalink = '';
+        const key = JSON.stringify([file, sha, permalink]);
+        if (Object.hasOwn(saved, key)) {
+            const url = saved[key];
+            if (safeSourceUrl(url.replace('{line}', '1').replace('{column}', '1')) &&
+                (!url.startsWith('report-sources/') || fs.existsSync(path.join(outputDir, url.split('#')[0]))))
+                return url;
+            delete saved[key];
+        }
+        if (!files.has(key)) {
+            let url;
+            try {
+                const bytes = fs.readFileSync(file);
+                const hash = digest(bytes);
+                if (!sha || sha === hash)
+                    url =
+                        (/^https?:\/\//.test(permalink) ? permalink + '#L{line}' : repository(file, bytes)) ||
+                            localPage(name || path.basename(file), bytes, hash) ||
+                            pathToFileURL(file).href + '#L{line}';
+            }
+            catch (e) {
+                if (!['ENOENT', 'ENOTDIR', 'EISDIR'].includes(e.code))
+                    throw e;
+            }
+            files.set(key, url);
+            if (url)
+                saved[key] = url;
+        }
+        return files.get(key);
+    }
+    return { target, localPage };
+}
+module.exports = { reportSourceFiles, digest, copyReportSourcePages, canonical };
+//# sourceMappingURL=report_source_files.js.map
+
+/***/ },
+
+/***/ 344
+(module) {
+
+"use strict";
+// Copyright 2026 The Lynx Authors. All rights reserved.
+// Licensed under the Apache License Version 2.0.
+
+// Use declared representatives only. Keep downstream terminals together as
+// their own scenario when including the upstream entry would hide other routes.
+function cutScenarios(ids, terminals) {
+    if (!ids.length)
+        return [];
+    const sets = [[], ...ids.map((id) => [id])], downstream = ids.filter((id) => terminals.includes(id));
+    if (downstream.length > 1 && downstream.length < ids.length)
+        sets.push(downstream);
+    if (ids.length > 1)
+        sets.push(ids);
+    return sets;
+}
+function checkRepresentativeCuts(data, snapshot, slot, ids, terminals) {
+    const sets = cutScenarios(ids, terminals);
+    const fail = () => {
+        throw new Error('Invalid representative_cuts: finalize using this snapshot, slot and the displayed representatives');
+    };
+    if (!sets.length) {
+        if (data !== undefined)
+            fail();
+        return;
+    }
+    const natural = (n) => Number.isSafeInteger(n) && n >= 0;
+    if (!Array.isArray(snapshot?.residual?.unclassified) ||
+        !natural(snapshot.residual.unclassified_bytes) ||
+        data?.version !== 1 ||
+        data.snapshot_sha256 !== snapshot.sha256 ||
+        data.slot_id !== slot ||
+        !Array.isArray(data.rows) ||
+        sets.length !== data.rows.length)
+        fail();
+    for (const [i, set] of sets.entries()) {
+        const row = data.rows[i];
+        if (!row ||
+            !Array.isArray(row.blocked_ids) ||
+            row.blocked_ids.length !== set.length ||
+            set.some((id, j) => id !== row.blocked_ids[j]) ||
+            !natural(row.reachable_count) ||
+            !natural(row.reachable_bytes) ||
+            row.reachable_count > snapshot.residual.unclassified.length ||
+            row.reachable_bytes > snapshot.residual.unclassified_bytes ||
+            row.reachable_bytes < row.reachable_count ||
+            (!row.reachable_count && row.reachable_bytes))
+            fail();
+        for (let j = 0; j < i; j++) {
+            const prior = data.rows[j];
+            if (sets[j].every((id) => set.includes(id))) {
+                const count = prior.reachable_count - row.reachable_count, bytes = prior.reachable_bytes - row.reachable_bytes;
+                if (count < 0 || bytes < count || (!count && bytes))
+                    fail();
+            }
+        }
+    }
+    return data;
+}
+// Compare measured single cuts only. Equal counts need not disconnect the
+// same objects: connect winners only through a separately witnessed site.
+function cutAdvice(rows, nodeLabel, t, sites) {
+    const baseline = rows[0], single = rows.filter((r) => r.blocked_ids.length === 1);
+    const num = (n) => n.toLocaleString('en-US');
+    const names = (rs) => rs.map((r) => nodeLabel(r.blocked_ids[0])).join(' / ');
+    if (!baseline.reachable_count)
+        return [
+            t('基线中没有仍可达的非豁免分配，无需根据这张表选择修复对象。', 'The baseline has no reachable non-exempt allocations to prioritize.'),
+        ];
+    const min = Math.min(...single.map((r) => r.reachable_count));
+    const winners = single.filter((r) => r.reachable_count === min), ids = new Set(winners.map((r) => r.blocked_ids[0]));
+    const collective = rows.at(-1), lines = [];
+    if (min === baseline.reachable_count) {
+        lines.push(t('单独屏蔽任何代表对象都没有减少可达分配，不能据此选定单一修复点。', 'No single representative reduces the reachable population. These measurements do not identify a single fix.'));
+    }
+    else {
+        const bestBytes = Math.min(...winners.map((r) => r.reachable_bytes)), byBytes = new Map();
+        for (const r of winners) {
+            if (!byBytes.has(r.reachable_bytes))
+                byBytes.set(r.reachable_bytes, []);
+            byBytes.get(r.reachable_bytes).push(r);
+        }
+        const groups = [...byBytes.entries()].sort(([a], [b]) => a - b);
+        for (const [bytes, group] of groups)
+            lines.push(names(group) +
+                '：' +
+                t(`单独屏蔽${group.length > 1 ? '其中任一对象' : ''}后剩 ${num(min)} 个分配、${num(bytes)} B。按分配数计，收益在已测单对象中最大；比基线少 ${num(baseline.reachable_count - min)} 个、${num(baseline.reachable_bytes - bytes)} B。`, `Blocking ${group.length > 1 ? 'any one of these objects' : 'this object'} leaves ${num(min)} allocations (${num(bytes)} B), the lowest count among single cuts: ${num(baseline.reachable_count - min)} fewer allocations and ${num(baseline.reachable_bytes - bytes)} fewer bytes than baseline.`));
+        // A verified site is actionable only if it stores a winning target in this
+        // semantic step. An upstream winner alone does not identify a removable edge.
+        const relevant = sites.filter((s) => ids.has(s.to));
+        if (relevant.length) {
+            for (const s of relevant)
+                lines.push(t('优先修复这条注册或写入链路：', 'Prioritize this registration or write: ') +
+                    (ids.has(s.from) ? nodeLabel(s.from) + ' → ' : '') +
+                    nodeLabel(s.to) +
+                    '。 ' +
+                    s.detail);
+            lines.push(t('核对页面退出时是否解除本页建立的引用；若是回调注册，应注销同一个回调，保留其他页面仍在使用的条目。', 'Check that teardown removes this page’s reference. For a callback registration, unregister that same callback and preserve entries used by other pages.'));
+        }
+        else
+            lines.push(t('优先核查上述对象的持有者在页面退出时如何释放引用；单凭屏蔽结果不能定位到具体的注册或写入语句。', 'Check how the holders of these objects release their references at teardown. Node cuts alone do not identify a registration or write statement.'));
+        const leastBytes = Math.min(...single.map((r) => r.reachable_bytes));
+        if (leastBytes < bestBytes)
+            lines.push(t('若优先降低字节数，单独屏蔽以下对象的剩余字节最少：', 'For byte savings, the lowest remaining size comes from: ') +
+                names(single.filter((r) => r.reachable_bytes === leastBytes)) +
+                ` (${num(leastBytes)} B)`);
+    }
+    if (collective.blocked_ids.length > 1 && collective.reachable_count < min)
+        lines.push(t(`联合屏蔽全部代表对象后还剩 ${num(collective.reachable_count)} 个分配、${num(collective.reachable_bytes)} B，比最佳单点再少 ${num(min - collective.reachable_count)} 个。请核查其余持有路径；各单点收益不可相加。`, `Blocking all representatives leaves ${num(collective.reachable_count)} allocations (${num(collective.reachable_bytes)} B), ${num(min - collective.reachable_count)} fewer than the best single cut. Investigate the remaining paths; individual savings are not additive.`));
+    else if (collective.blocked_ids.length > 1 &&
+        winners.some((w) => w.reachable_count === collective.reachable_count && w.reachable_bytes === collective.reachable_bytes) &&
+        min < baseline.reachable_count)
+        lines.push(t('最佳单点已达到同时屏蔽全部代表对象的结果。', 'The best single cut already matches the joint cut of all representatives.'));
+    return lines;
+}
+function cutSection(data, location, nodeLabel, localize, { plain = false, sectionId = '', heading = (title) => `<h4>${title}</h4>`, sites = /** @type {{from:number,to:number,detail:string}[]} */ ([]), } = {}) {
+    if (!data)
+        return '';
+    const t = (zh, en) => localize({ zh, en });
+    const title = t('屏蔽代表对象后仍可达的残留', 'Residual allocations still reachable after blocking representatives');
+    const scope = t(`仅统计 slot ${data.slot_id} 中仍可从 GC 根经强引用到达的分配。已排除已知非泄漏规则覆盖的节点，每个分配按自身字节数计一次。`, `Counts only slot ${data.slot_id} allocations still reachable from GC roots through strong references. Known non-leak rule matches are excluded; each allocation contributes its shallow size once.`);
+    const guide = t('屏蔽整个对象模拟的是根可达性变化，不能保证删除一条引用就能回收同样的字节；剩余分配也不一定是泄漏。修复后请在相同场景重新录制 Trace 验证。', 'Blocking a whole object simulates reachability. Removing one reference may not reclaim the same bytes, and remaining allocations are not necessarily leaks. Record a new trace in the same scenario to verify the fix.');
+    const headers = [
+        t('屏蔽对象', 'Blocked objects'),
+        t('仍可达分配数', 'Reachable allocations'),
+        t('仍可达字节数（B）', 'Reachable bytes (B)'),
+    ];
+    const rows = data.rows.map((r, i) => {
+        const labels = r.blocked_ids.map(nodeLabel).join(' + ');
+        const scenario = !i
+            ? t('未屏蔽（基线）', 'None (baseline)')
+            : r.blocked_ids.length === 1
+                ? labels
+                : (i === data.rows.length - 1
+                    ? t('同时屏蔽全部代表对象', 'All representatives together')
+                    : t('同时屏蔽下游代表对象', 'Downstream representatives together')) +
+                    (plain ? '：' : '<br>') +
+                    labels;
+        return [scenario, r.reachable_count.toLocaleString('en-US'), r.reachable_bytes.toLocaleString('en-US')];
+    });
+    const adviceTitle = t('优化建议', 'Optimization advice'), advice = cutAdvice(data.rows, nodeLabel, t, sites);
+    if (plain)
+        return `\n${title} · ${location}\n${scope}\n${[headers, ...rows].map((row) => row.join(' | ')).join('\n')}\n${adviceTitle}\n${advice.join('\n')}\n${guide}\n`;
+    const id = sectionId
+        ? ` id="${sectionId.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}"`
+        : '';
+    return `<section class="representative-cuts"${id}>${heading(title)}<p>${location} · ${scope}</p><div class="report-table-wrap"><table><thead><tr>${headers.map((h) => `<th scope="col">${h}</th>`).join('')}</tr></thead><tbody>${rows.map(([label, count, bytes]) => `<tr><th scope="row">${label}</th><td>${count}</td><td>${bytes}</td></tr>`).join('')}</tbody></table></div><div class="cut-advice"><b>${adviceTitle}</b>${advice.map((line) => `<p>${line}</p>`).join('')}</div><p>${guide}</p></section>`;
+}
+const cutStyles = `.representative-cuts{margin:16px 0;overflow-wrap:anywhere}.representative-cuts .report-table-wrap{overflow-x:auto}.representative-cuts table{width:100%;border-collapse:collapse}.representative-cuts tbody th{font-weight:normal;text-align:start}.representative-cuts tr>:not(:first-child){text-align:end;font-variant-numeric:tabular-nums}.representative-cuts td{white-space:nowrap}`;
+module.exports = { cutScenarios, checkRepresentativeCuts, cutSection, cutStyles };
+//# sourceMappingURL=representative_cuts.js.map
+
+/***/ },
+
+/***/ 6666
+(module) {
+
+"use strict";
+// Copyright 2026 The Lynx Authors. All rights reserved.
+// Licensed under the Apache License Version 2.0.
+
+// Also shipped by the independently installed js-memory-analyzer. All identities come
+// from measured nodes, never from a display label. end is an exclusive edge index.
+function checkRetentionCoverage(findingId, sections, anchors, queries, conclusions, enforceCoverage) {
+    const fail = (message) => {
+        throw new Error(`Invalid retention path for finding ${findingId}: ${message}`);
+    };
+    const positions = new Map(), names = new Set();
+    const hash = sections[0].hash;
+    const plainName = (name) => name?.replace(/ \[(?:holder )?(?:slot=\d+|untracked)\]$/, '');
+    const same = (a, b) => a.id === b.id && a.ord === b.ord;
+    for (const [i, { path, start, end, hash: currentHash }] of sections.entries()) {
+        const first = path[start].from;
+        if (i) {
+            const fork = positions.get(first.id);
+            if (currentHash !== hash ||
+                !fork ||
+                fork.ord !== first.ord ||
+                start !== fork.at ||
+                !path.slice(0, start).every((e, j) => {
+                    const other = fork.path[j];
+                    return (e.edge.index === other.edge.index &&
+                        e.edge.name === other.edge.name &&
+                        e.edge.type === other.edge.type &&
+                        same(e.from, other.from) &&
+                        same(e.to, other.to));
+                }))
+                fail(`branch ${i} must start at a displayed fork on the same snapshot and measured root path`);
+        }
+        else {
+            positions.set(first.id, { ord: first.ord, path, at: start });
+            names.add(plainName(first.name));
+        }
+        for (let j = start; j < end; j++) {
+            const n = path[j].to;
+            if (positions.has(n.id))
+                fail(`repeated @${n.id}; show the shared prefix once and start the branch at its fork`);
+            positions.set(n.id, { ord: n.ord, path, at: j + 1 });
+            names.add(plainName(n.name));
+        }
+    }
+    if (!enforceCoverage)
+        return;
+    const missing = (label) => fail(`${label} is not on the displayed main path or a downstream branch`);
+    for (const a of anchors) {
+        if (a.hash !== hash || positions.get(a.id)?.ord !== a.ord)
+            missing(`${a.label} (@${a.id})`);
+    }
+    for (const conclusion of conclusions) {
+        for (const m of conclusion.matchAll(/@(\d+)(?!\d|\.\d)/g)) {
+            if (!positions.has(Number(m[1])))
+                missing(m[0]);
+        }
+        // Catch a queried class named only in prose (no @id or anchor). This is a
+        // coverage diagnostic, not a way to select an instance by class name.
+        const words = new Set(conclusion.match(/[A-Za-z_$][\w$]*/g) || []);
+        for (const q of queries)
+            for (const s of q.samples || []) {
+                const name = plainName(s.node?.name);
+                if (s.snapshot_sha256 === hash && s.node?.type === 'object' && words.has(name) && !names.has(name))
+                    missing(`${name} (queried @${s.node.id}; bind the intended instance explicitly)`);
+            }
+    }
+}
+// A displayed route witnesses reachability only. Test the proposed main start against
+// each claimed node, each section endpoint and the actual target-slot crossings.
+function retentionEntryScope(sections, anchors, conclusions, slot) {
+    const main = sections[0], entry = main.path[main.start].from;
+    const named = new Set(anchors.map((a) => a.id)), targets = new Map();
+    for (const text of conclusions)
+        for (const m of text.matchAll(/@(\d+)(?!\d|\.\d)/g))
+            named.add(Number(m[1]));
+    const owned = (n) => Number.isSafeInteger(slot) && n.name?.endsWith(` [slot=${slot}]`);
+    for (const { path, start, end } of sections) {
+        for (let i = start; i < end; i++) {
+            const { from, to } = path[i];
+            if (i === end - 1 || named.has(to.id) || (!owned(from) && owned(to)))
+                targets.set(to.id, to);
+        }
+    }
+    return { entry, targets: [...targets.values()], owned, main };
+}
+// Pick a reviewable alternative on the measured path. Prefer the nearest object
+// with an observable property leading to the escape, then the escape itself.
+// Only suggest it if it covers every target; a suggestion is not a source/write proof.
+function suggestRetentionEntry({ main, targets, owned }, dominates) {
+    const edges = main.path.slice(main.start, main.end);
+    const crossing = edges.findIndex((e) => !owned(e.from) && owned(e.to));
+    const prefix = crossing < 0 ? edges : edges.slice(0, crossing + 1);
+    const candidates = [...prefix]
+        .reverse()
+        .filter((e) => e.from.type === 'object' && e.edge.type === 'property')
+        .map((e) => e.from);
+    if (crossing >= 0)
+        candidates.push(edges[crossing].to);
+    candidates.push(...prefix.map((e) => e.from).reverse());
+    return candidates.find((n) => n.ord !== 0 &&
+        n.type !== 'synthetic' &&
+        edges.some((e) => e.from.id === n.id) &&
+        targets.every((t) => t.id === n.id || dominates(n, t)));
+}
+// Derived by the analyzer from the complete strong graph, including roots absent
+// from the bounded exported paths. Never derive a dominator from a displayed edge.
+function checkRetentionEntry(findingId, sections, anchors, queries, conclusions, slot) {
+    const scope = retentionEntryScope(sections, anchors, conclusions, slot);
+    const { entry, targets } = scope, hash = sections[0].hash, parents = new Map();
+    const fail = (msg) => {
+        throw new Error(`Invalid retention path for finding ${findingId}: ${msg}`);
+    };
+    const root = scope.main.path[0].from;
+    if (root.ord !== 0 || !Number.isSafeInteger(root.id))
+        fail('expected a measured path from the snapshot root');
+    if (entry.ord === 0 || entry.type === 'synthetic')
+        fail('a synthetic root cannot explain retention');
+    function record(id, parent) {
+        if (!Number.isSafeInteger(id) || !Number.isSafeInteger(parent))
+            return;
+        if (parents.has(id) && parents.get(id) !== parent)
+            fail(`conflicting full-graph dominator for @${id}`);
+        parents.set(id, parent);
+    }
+    for (const q of queries)
+        for (const s of q.samples || []) {
+            if (s.snapshot_sha256 !== hash)
+                continue;
+            for (const f of s.node_facts || [])
+                record(f.node_id, f.dominator_id);
+            let child = s.node?.id;
+            for (const d of s.dominator_chain || []) {
+                record(child, d.id);
+                child = d.id;
+            }
+        }
+    const ancestors = new Map();
+    for (const t of targets) {
+        const ids = new Set();
+        let id = t.id;
+        while (id !== root.id) {
+            if (ids.has(id) || !parents.has(id))
+                fail(`incomplete full-graph dominator chain for target @${t.id} at @${id}; query the target in snapshot ${hash}`);
+            ids.add(id);
+            id = parents.get(id);
+        }
+        ancestors.set(t.id, ids);
+    }
+    const dominates = (n, t) => ancestors.get(t.id).has(n.id);
+    const bypassed = targets.filter((t) => !dominates(entry, t));
+    if (bypassed.length) {
+        const next = suggestRetentionEntry(scope, dominates);
+        fail(`@${entry.id} is bypassed by a GC-root path to ${bypassed.map((t) => `@${t.id}`).join(', ')}; ` +
+            (next
+                ? `review @${next.id} as from_id and trim the measured prefix`
+                : 'no common explanatory entry established; separate independently supported claims or record the gap'));
+    }
+}
+// The root witness explains the lifetime of the holder. It is independently
+// measured and may use another root, so it never participates in causal dominance.
+function checkRootContext(id, main, upstream) {
+    const fail = (msg) => {
+        throw new Error(`Invalid retention path for finding ${id}: ${msg}`);
+    };
+    if (!upstream)
+        fail('supply root_context with measured steps from the snapshot root to from_id');
+    const { path, start, end, hash, endpoints } = upstream, entry = main.path[main.start].from;
+    const last = path[end - 1];
+    if (hash !== main.hash ||
+        start !== 0 ||
+        path[0].from.ord !== 0 ||
+        last.to.id !== entry.id ||
+        last.to.ord !== entry.ord)
+        fail('root_context must start at the root and end at the exact causal entry in the same snapshot');
+    if (end > 1 && last.from.type === 'object' && last.edge.type === 'property' && !endpoints.includes(last.from.id))
+        fail(`root_context: expose @${last.from.id} as a step endpoint and explain its ${last.edge.name} property`);
+}
+// Recognize forwarding by adjacent measured edges, not by a class name such as
+// "Function": a callback or an embedder object may itself be the relevant holder.
+function forwardingHop(incoming, outgoing) {
+    const a = incoming.edge, b = outgoing.edge, n = incoming.to;
+    if (n.type === 'native' || n.type === 'hidden' || n.type === 'array') {
+        if (a.type === 'internal' && a.name === 'elements' && b.type === 'element')
+            return true;
+        if (a.type === 'context' && b.type === 'internal' && b.name === 'referenced_value')
+            return true;
+    }
+    return (['object', 'closure'].includes(n.type) &&
+        (a.type === 'context' || (a.type === 'internal' && a.name === 'referenced_value')) &&
+        b.type === 'internal' &&
+        ['this_val', 'bound_this'].includes(b.name));
+}
+// Complete portable context without the work directory. Older citations with
+// a complete window need no migration; at EOF only the source length can
+// distinguish the real boundary from a truncated quote.
+function checkSourceContext(s) {
+    const first = Math.max(1, s.line - 3), count = s.source_line_count;
+    const last = count === undefined ? s.line + 3 : Math.min(count, s.line + 3);
+    if ((count !== undefined && (!Number.isSafeInteger(count) || count < s.line)) ||
+        !Array.isArray(s.excerpt) ||
+        s.excerpt.length !== last - first + 1 ||
+        !s.excerpt.every((r, i) => r?.line === first + i && typeof r.text === 'string'))
+        throw new Error(`Incomplete retention source context at ${s.display_file || s.file}:${s.line}; finalize from the full source file to include the three available lines on each side`);
+}
+function namedPrototypeCapture(row, next, prototype = row?.from?.is_prototype) {
+    return !!(prototype &&
+        row.edge.type === 'property' &&
+        (row.to.type === 'closure' || row.to.is_function) &&
+        next?.from.id === row.to.id &&
+        next.from.ord === row.to.ord &&
+        next.edge.type === 'context' &&
+        next.edge.name !== 'this' &&
+        /^[$_\p{ID_Start}][$\u200c\u200d_\p{ID_Continue}]*$/u.test(next.edge.name));
+}
+// Portable check: bind the result of the raw AST audit to BOTH measured edges
+// and to the specific role's selected source coordinates in this step.
+function methodCitationMatches(s, check, role, mapHash) {
+    const m = s?.release_method, p = check[role];
+    if (!p ||
+        m?.role !== role ||
+        !Array.isArray(m.mapping) ||
+        m.source_sha256 !== s.source_sha256 ||
+        !['release_correlated', 'snapshot_exact'].includes(s.provenance))
+        return false;
+    const leaf = m.mapping.at(-1);
+    if (leaf && (!mapHash || m.mapping[0].map_sha256 !== mapHash || leaf.source_sha256 !== s.source_sha256))
+        return false;
+    if (!leaf && s.source_sha256 !== check.generated_sha256)
+        return false;
+    const point = leaf ?? p;
+    return (point.line === s.line &&
+        Number.isSafeInteger(point.column) &&
+        typeof s.quote === 'string' &&
+        s.column <= point.column &&
+        point.column < s.column + s.quote.length);
+}
+function checkRetentionPresentation(id, spec, sections, anchors, conclusions, slot, upstream, sources = [], materials = [], sourceScripts = [], queries = [], releaseBindings = [], methodAudits = []) {
+    const fail = (msg) => {
+        throw new Error(`Invalid retention path for finding ${id}: ${msg}`);
+    };
+    const visible = new Set([spec.from_id, ...sections.flatMap((s) => s.endpoints)]);
+    for (const w of sections.slice(1)) {
+        const end = w.path[w.end - 1].to;
+        if (!end.type)
+            fail(`downstream endpoint @${end.id} is missing its measured node type`);
+        if (['string', 'concatenated string', 'sliced string'].includes(end.type))
+            fail(`string @${end.id} is allocation evidence, not a downstream branch endpoint; stop at its semantic holder and keep the string in the allocation breakdown`);
+    }
+    const required = retentionEntryScope(sections, anchors, conclusions, slot).targets.map((t) => t.id);
+    required.push(...sections.slice(1).map((s) => s.path[s.start].from.id));
+    const hidden = [...new Set(required.filter((n) => !visible.has(n)))];
+    if (hidden.length)
+        fail(`split steps at ${hidden.map((n) => '@' + n).join(', ')}; a key object inside collapsed heap edges is not a visible step endpoint`);
+    checkRootContext(id, sections[0], upstream);
+    const bound = materials.filter((m) => m.kind === 'generated-js' &&
+        m.producer === 'symbolize-snapshot' &&
+        m.status === 'resolved' &&
+        m.snapshot_sha256 === upstream.hash &&
+        m.preflight?.status === 'matched' &&
+        m.preflight.confidence === 'high');
+    const boundHashes = [...new Set(bound.map((m) => m.sha256))];
+    const parseGaps = new Set();
+    for (const section of [spec, ...(spec.branches || []), spec.root_context])
+        for (const step of section.steps)
+            for (const s of step.property_searches || [])
+                if (s?.failure_kind === 'parse-error' && s.candidate_count === null && s.snapshot_sha256 === upstream.hash &&
+                    s.blocked_reason?.startsWith('Acorn: ') && s.blocked_reason.includes(s.generated_sha256) &&
+                    step.text.includes(s.blocked_reason) && bound.some(m => m.sha256 === s.generated_sha256 && m.script_id === s.script_id))
+                    parseGaps.add(`${s.edge_index}:${s.script_id}:${s.generated_sha256}`);
+    const parseGap = (edge, id, hash) => parseGaps.has(`${edge}:${id}:${hash}`);
+    const auditsByPair = new Map(methodAudits.map((a) => [`${a.check.property_edge_index}:${a.check.capture_edge_index}`, a]));
+    if (auditsByPair.size !== methodAudits.length)
+        fail('duplicate prototype method audit for edge pair');
+    const locations = new Map(), captures = new Map(), constructors = new Map();
+    for (const q of queries)
+        for (const sample of q.samples || []) {
+            if (sample.snapshot_sha256 !== upstream.hash)
+                continue;
+            for (const fact of sample.node_facts || []) {
+                const sym = fact.source_symbol;
+                if (fact.location)
+                    locations.set(fact.node_id, fact);
+                if (fact.constructor_location?.basis === 'current-prototype-constructor' && fact.constructor_symbol?.generated)
+                    constructors.set(fact.node_id, fact);
+                if (sym?.generated &&
+                    bound.some((m) => m.sha256 === sym.binding?.generated_sha256 && m.script_id === sym.binding.script_id) &&
+                    [sym.original?.excerpt?.text, sym.generated.excerpt?.text].some((text) => typeof text === 'string' && /\bthis\b/.test(text)))
+                    captures.set(fact.node_id, fact);
+            }
+        }
+    const requiredIds = new Set(required);
+    // Only a receiver expression starting at this closure's recorded position is
+    // positive portable evidence. A nearby `this` in a long minified line is not.
+    const directGetter = (sym) => {
+        const g = sym?.generated, ex = g?.excerpt, b = sym?.binding;
+        if (!ex ||
+            !Number.isSafeInteger(ex.column_start) ||
+            !bound.some((m) => m.sha256 === b?.generated_sha256 &&
+                m.script_id === b.script_id &&
+                ['release_correlated', 'snapshot_exact'].includes(m.alignment)))
+            return false;
+        const col = g.column - ex.column_start;
+        return col >= 0 && /^\(\s*\)\s*=>\s*(?:\{\s*return\s+)?this\b/.test(ex.text.slice(col));
+    };
+    const measuredWrites = new Map();
+    for (const [i, s] of sources.entries()) {
+        if (s.snapshot_sha256 !== sections[0].hash ||
+            !Number.isSafeInteger(s.holding_edge_index) ||
+            !['snapshot_exact', 'release_correlated'].includes(s.provenance))
+            continue;
+        const entries = measuredWrites.get(s.holding_edge_index) ?? [];
+        entries.push(i);
+        measuredWrites.set(s.holding_edge_index, entries);
+    }
+    for (const [index, w] of [...sections, upstream].entries()) {
+        const authored = index === sections.length ? spec.root_context : index === 0 ? spec : spec.branches[index - 1];
+        const endpoints = new Set(w.endpoints), unnecessary = [];
+        let stepIndex = 0;
+        for (let j = w.start; j < w.end; j++) {
+            const row = w.path[j], next = w.path[j + 1], step = authored.steps[stepIndex];
+            const aligned = measuredWrites.get(row.edge.index);
+            const prev = w.path[j - 1];
+            const pair = namedPrototypeCapture(row, next)
+                ? [row, next, 'definition']
+                : namedPrototypeCapture(prev, row)
+                    ? [prev, row, 'reference']
+                    : null;
+            if (pair) {
+                const [prop, ctx, role] = pair, fact = locations.get(prop.to.id), loc = fact?.location;
+                const js = bound.find((m) => m.script_id === loc?.script_id &&
+                    (['release_correlated', 'snapshot_exact'].includes(m.alignment) ||
+                        releaseBindings.some((b) => b.release_project && b.script_id === m.script_id && b.generated_sha256 === m.sha256)));
+                const audit = auditsByPair.get(`${prop.edge.index}:${ctx.edge.index}`);
+                if (audit || (js && !parseGap(prop.edge.index, js.script_id, js.sha256))) {
+                    if (!js || !audit)
+                        fail(`prototype method ${prop.edge.name}: missing closure binding or raw finalization audit for context:${ctx.edge.name}; rerun --finalize`);
+                    const positive = (aligned || []).filter((i) => step.source_indices?.includes(i)).map((i) => sources[i]);
+                    const mapHash = materials.find((m) => m.snapshot_sha256 === w.hash &&
+                        m.script_id === js.script_id &&
+                        m.kind === 'sourcemap' &&
+                        m.status === 'resolved' &&
+                        m.producer === 'symbolize-snapshot')?.sha256;
+                    const valid = (c) => {
+                        const g = fact.source_symbol?.generated;
+                        const coord = (p) => p && Number.isSafeInteger(p.line) && p.line > 0 && Number.isSafeInteger(p.column) && p.column > 0;
+                        return (c &&
+                            [
+                                'closure_id',
+                                'property_edge_index',
+                                'capture_edge_index',
+                                'script_id',
+                                'generated_sha256',
+                                'closure_offset',
+                                'variable',
+                                'property',
+                                'reason',
+                            ].every((k) => c[k] === audit.check[k]) &&
+                            ['closure', 'definition', 'reference'].every((k) => c[k] === audit.check[k] ||
+                                (c[k] &&
+                                    audit.check[k] &&
+                                    c[k].line === audit.check[k].line &&
+                                    c[k].column === audit.check[k].column)) &&
+                            c.closure_id === prop.to.id &&
+                            c.property_edge_index === prop.edge.index &&
+                            c.capture_edge_index === ctx.edge.index &&
+                            c.variable === ctx.edge.name &&
+                            c.property === prop.edge.name &&
+                            c.script_id === loc.script_id &&
+                            c.generated_sha256 === js.sha256 &&
+                            c.closure_offset === loc.source_offset &&
+                            coord(c.closure) &&
+                            (!g || (c.closure.line === g.line + 1 && c.closure.column === g.column + 1)) &&
+                            (g ||
+                                loc.source_offset !== undefined ||
+                                (c.closure.line === loc.line + 1 && c.closure.column === loc.column + 1)) &&
+                            (c.definition === null || coord(c.definition)) &&
+                            (c.reference === null || (c.definition && coord(c.reference))));
+                    };
+                    const site = audit.sites?.[role];
+                    const hit = positive.some((s) => {
+                        if (!site ||
+                            s.target_id !== row.from.id ||
+                            !valid(s.release_method?.check) ||
+                            !methodCitationMatches(s, s.release_method.check, role, mapHash))
+                            return false;
+                        const point = s.release_method.mapping.at(-1) ?? audit.check[role];
+                        return site.source_sha256 === s.source_sha256 && site.line === point.line && site.column === point.column;
+                    });
+                    if (!hit &&
+                        !step.method_searches?.some((c) => valid(c) &&
+                            c[role] === null &&
+                            typeof c.reason === 'string' &&
+                            c.reason.trim() &&
+                            (step.text.includes(c.reason) ||
+                                (typeof step.method_gap === 'string' &&
+                                    step.method_gap.trim() &&
+                                    step.text.includes(step.method_gap)))))
+                        fail(`prototype method ${prop.edge.name}, context:${ctx.edge.name} (edge ${row.edge.index}): cite the ${role} from --holding-sources or record its replayed negative method_searches check`);
+                }
+            }
+            const capture = row.edge.type === 'context' && row.edge.name === 'this' && captures.get(row.from.id)?.source_symbol;
+            const cited = (aligned || []).filter((i) => step.source_indices?.includes(i)).map((i) => sources[i]);
+            if (capture && directGetter(capture)) {
+                const b = capture.binding, g = capture.generated, o = capture.original;
+                if (!cited.some((s) => {
+                    const pos = s.source_sha256 === b.generated_sha256 ? g : o && s.source_sha256 === o.source_sha256 ? o : undefined;
+                    return (s.target_id === row.from.id &&
+                        pos &&
+                        s.line === pos.line + 1 &&
+                        /\bthis\b/.test(s.quote) &&
+                        (pos.column == null || (s.column <= pos.column + 1 && pos.column < s.column - 1 + s.quote.length)));
+                }))
+                    fail(`cite the located release getter for @${row.from.id} at ${g.line + 1}:${g.column + 1} on capture edge ${row.edge.index}; capture_searches cannot replace available receiver code`);
+            }
+            if (row.edge.type === 'property' && j + 1 < w.end && next.edge.type === 'context' && next.edge.name === 'this') {
+                const stored = captures.get(row.to.id), getter = stored?.source_symbol, owner = constructors.get(row.from.id);
+                const b = getter?.binding, ctor = owner?.constructor_location, os = owner?.constructor_symbol?.binding;
+                if (directGetter(getter) &&
+                    ctor &&
+                    ctor.script_id === b.script_id &&
+                    os?.generated_sha256 === b.generated_sha256) {
+                    const checked = (c) => c &&
+                        c.capture_edge_index === next.edge.index &&
+                        c.constructor_offset === ctor.source_offset &&
+                        Number.isSafeInteger(c.closure_offset) &&
+                        c.closure_offset === stored.location?.source_offset;
+                    const writer = cited.some((s) => {
+                        const r = s.release_write, c = r?.receiver_check;
+                        return (s.target_id === row.from.id &&
+                            r?.script_id === b.script_id &&
+                            r.generated_sha256 === b.generated_sha256 &&
+                            r.source_sha256 === s.source_sha256 &&
+                            checked(c) &&
+                            Number.isSafeInteger(c.match?.parameter_index) &&
+                            c.match.parameter_index >= 0 &&
+                            c.match.position === `${r.line}:${r.column}`);
+                    });
+                    const ruledOut = Array.isArray(step.property_searches) &&
+                        step.property_searches.some((s) => s?.edge_index === row.edge.index &&
+                            s.snapshot_sha256 === w.hash &&
+                            s.script_id === b.script_id &&
+                            s.generated_sha256 === b.generated_sha256 &&
+                            checked(s.receiver_check) &&
+                            s.receiver_check.match === null);
+                    if (!writer && !ruledOut && !parseGap(row.edge.index, b.script_id, b.generated_sha256))
+                        fail(`check the measured constructor of @${row.from.id} and getter @${row.to.id} for property ${row.edge.name} (edge ${row.edge.index}); cite the matching parameter write or supply its replayed negative receiver_check`);
+                }
+            }
+            if (capture &&
+                !aligned?.some((i) => step.source_indices?.includes(i)) &&
+                !step.capture_searches?.some((s) => s.edge_index === row.edge.index &&
+                    s.snapshot_sha256 === w.hash &&
+                    s.script_id === capture.binding.script_id &&
+                    s.generated_sha256 === capture.binding.generated_sha256 &&
+                    s.line === capture.generated.line + 1 &&
+                    s.column === capture.generated.column + 1 &&
+                    typeof s.reason === 'string' &&
+                    s.reason.trim() &&
+                    step.text.includes(s.reason)))
+                fail(`captured receiver of @${row.from.id}: cite the located closure on context:this edge ${row.edge.index} as well as the property that stores the getter, or document the specific conflicting evidence at its measured definition`);
+            if (row.edge.type === 'property' &&
+                ['object', 'closure', 'array'].includes(row.from.type) &&
+                !aligned?.some((i) => step.source_indices?.includes(i))) {
+                const label = `${w === upstream ? 'root_context' : index === 0 ? 'main' : `branch ${index}`} property ${row.edge.name} (edge ${row.edge.index})`;
+                const searches = (Array.isArray(step.property_searches) ? step.property_searches : []).filter((s) => s?.edge_index === row.edge.index && s.snapshot_sha256 === w.hash);
+                const blocked = (s) => s.candidate_count === null &&
+                    typeof s.blocked_reason === 'string' &&
+                    s.blocked_reason.trim() &&
+                    step.text?.includes(s.blocked_reason) &&
+                    materials.some((m) => m.locator === s.material_locator &&
+                        m.status !== 'resolved' &&
+                        m.reason === s.blocked_reason &&
+                        (!m.snapshot_sha256 || m.snapshot_sha256 === w.hash) &&
+                        (!s.generated_sha256 || (m.sha256 === s.generated_sha256 && m.script_id === s.script_id)));
+                if (!boundHashes.length && sourceScripts.length && !searches.some(blocked))
+                    fail(`${label}: no bound source inventory; symbolize the prepared inputs or cite an actual unavailable material and its reason in property_searches`);
+                for (const hash of boundHashes) {
+                    const s = searches.find((s) => s.generated_sha256 === hash && bound.some((m) => m.sha256 === hash && m.script_id === s.script_id));
+                    const release = releaseBindings.some((b) => b.release_project && b.generated_sha256 === hash) ||
+                        bound.some((m) => m.sha256 === hash && ['release_correlated', 'snapshot_exact'].includes(m.alignment));
+                    if (s?.candidate_count > 0 &&
+                        release &&
+                        (s.review_mode !== 'release' ||
+                            !Array.isArray(s.initializer_positions) ||
+                            !s.initializer_positions.every((p) => s.write_positions?.includes(p)) ||
+                            new Set(s.initializer_positions).size !== s.initializer_positions.length))
+                        fail(`${label}: review the initializer against both measured endpoints with the prepared release; an offset-only search or a prose rejection cannot replace that review`);
+                    if (s?.candidate_count > 0 && release && s.initializer_positions?.length === 1)
+                        fail(`${label}: cite the corroborated field initialization at ${s.initializer_positions[0]}; registration or later mutation is a separate edge`);
+                    if (!s ||
+                        (!blocked(s) && !parseGap(row.edge.index, s.script_id, hash) &&
+                            (!Number.isSafeInteger(s.candidate_count) ||
+                                s.candidate_count < 0 ||
+                                !Array.isArray(s.write_positions) ||
+                                s.write_positions.length !== s.candidate_count ||
+                                s.write_positions.some((p) => typeof p !== 'string' || !/^[1-9]\d*:[1-9]\d*$/.test(p)) ||
+                                (s.candidate_count &&
+                                    !s.write_positions.every((p) => Array.isArray(s.rejected) &&
+                                        s.rejected.some((r) => r?.position === p &&
+                                            typeof r.reason === 'string' &&
+                                            r.reason.trim() &&
+                                            step.text.includes(r.reason)))))))
+                        fail(`${label}: cite the reviewed holding source, or run find-retention-writes.js on bound JS ${hash} and record property_searches with specific reasons for rejected writes`);
+                }
+            }
+            if (aligned && !aligned.some((i) => step.source_indices?.includes(i)))
+                fail(`cite the reviewed holding source for edge ${row.edge.index} in this step (@${row.from.id} → @${row.to.id}); available source_indices: ${aligned.join(', ')}`);
+            if (!endpoints.has(row.to.id))
+                continue;
+            if (j + 1 < w.end && !requiredIds.has(row.to.id) && forwardingHop(row, next))
+                unnecessary.push(`@${row.to.id}`);
+            stepIndex++;
+        }
+        if (unnecessary.length)
+            fail(`merge forwarding endpoints ${unnecessary.join(', ')} into the next semantic step; keep the raw edges, source citations and annotations on the combined segment`);
+    }
+    const roles = new Set(spec.steps.flatMap((s) => (s.origin_annotations || []).map((a) => a.role)));
+    const gaps = spec.origin_gaps ?? {};
+    if (!gaps ||
+        typeof gaps !== 'object' ||
+        Array.isArray(gaps) ||
+        Object.keys(gaps).some((k) => !['site', 'trigger'].includes(k)))
+        fail('invalid origin_gaps');
+    for (const role of ['site', 'trigger']) {
+        const gap = gaps[role];
+        if (roles.has(role) ? gap !== undefined : typeof gap !== 'string' || !gap.trim() || gap.length > 2000)
+            fail(`supply a measured main-path ${role} annotation or origin_gaps.${role} explaining what was checked and why it is unresolved (not both)`);
+    }
+}
+function objectIdLabel(label, id) {
+    return `${String(label).replace(/@\d+$/, '')}@${id}`;
+}
+function sourceTarget(queries, source) {
+    if (source.target_ref === undefined) {
+        if (source.holding_edge_index !== undefined)
+            return;
+        for (const q of queries)
+            for (const s of q.samples) {
+                if (s.snapshot_sha256 === source.snapshot_sha256 && s.node?.id === source.target_id)
+                    return { node: s.node, label: s.target };
+            }
+        return;
+    }
+    const m = /^\/queries\/(\d+)\/samples\/(\d+)\/(?:path|paths\/(\d+))\/(\d+)\/(from|to)$/.exec(source.target_ref);
+    if (!m)
+        return;
+    const s = queries[+m[1]]?.samples?.[+m[2]];
+    if (!s || s.snapshot_sha256 !== source.snapshot_sha256)
+        return;
+    const row = (m[3] === undefined ? s.path : s.paths?.[+m[3]])?.[+m[4]], n = row?.[m[5]];
+    if (!row?.edge ||
+        row.edge.type === 'weak' ||
+        row.bookkeeping ||
+        n?.id !== source.target_id ||
+        !Number.isSafeInteger(n.ord) ||
+        n.ord < 0 ||
+        (source.holding_edge_index !== undefined &&
+            (!Number.isSafeInteger(source.holding_edge_index) || source.holding_edge_index !== row.edge.index)))
+        return;
+    return { node: n };
+}
+// Prefer the explicit object identity. Never link a bare alias to a mention of
+// the same class with a different numeric ID, or append an ID twice.
+function objectMention(text, label, id) {
+    const full = objectIdLabel(label, id);
+    const name = full.slice(0, full.lastIndexOf('@'));
+    if (!name)
+        return;
+    for (let i = text.indexOf(name); i >= 0; i = text.indexOf(name, i + name.length)) {
+        const suffix = /^@(\d+)/.exec(text.slice(i + name.length));
+        if (suffix ? suffix[1] === String(id) : label === name)
+            return { index: i, length: name.length + (suffix?.[0].length ?? 0) };
+    }
+}
+module.exports = {
+    namedPrototypeCapture,
+    methodCitationMatches,
+    checkSourceContext,
+    checkRetentionCoverage,
+    retentionEntryScope,
+    suggestRetentionEntry,
+    checkRetentionEntry,
+    checkRetentionPresentation,
+    checkRootContext,
+    objectIdLabel,
+    sourceTarget,
+    objectMention,
+};
+//# sourceMappingURL=retention_coverage.js.map
+
+/***/ },
+
+/***/ 3067
+(module) {
+
+"use strict";
+
+// Only the local renderer produces relative targets. SourceMap names (including
+// file: URLs from a build machine) are labels, never navigation targets.
+function safeSourceUrl(url) {
+    if (typeof url === 'string' && /^https?:\/\//i.test(url)) {
+        try {
+            const target = new URL(url);
+            if (target.username || target.password)
+                return false;
+        }
+        catch {
+            return false;
+        }
+    }
+    return (typeof url === 'string' &&
+        !/[\s\\\x00-\x1f]/.test(url) &&
+        (/^https?:\/\/[^/]/i.test(url) ||
+            /^file:\/\/\/[^/]/i.test(url) ||
+            /^report-sources\/[a-f0-9]{64}\.html(?:#L[1-9]\d*)?$/.test(url)));
+}
+function sourceAnchor(url, body, arrow = false) {
+    if (!safeSourceUrl(url))
+        return arrow ? '' : body;
+    const href = url.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    return `<a data-report-source href="${href}" target="_blank" rel="noopener noreferrer"${arrow ? ' class="source-jump" aria-label="打开源码 / Open source" title="打开源码 / Open source"' : ''}>${body}</a>`;
+}
+function sourceAt(target, line, column) {
+    if (!target || !Number.isSafeInteger(line) || line < 1 || (target.includes('{column}') && column == null))
+        return undefined;
+    return target.replace(/\{line\}/g, String(line)).replace(/\{column\}/g, String(column));
+}
+function sourceSummary(url, caption) {
+    const jump = sourceAnchor(url, '<svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 12.5h2A6.5 6.5 0 0 0 11 6V2.5m-3.5 3.5L11 2.5l3.5 3.5"/></svg>', true);
+    return `<summary${jump ? ' class="source-summary"' : ''}>${caption}${jump}</summary>`;
+}
+// Reserve the hit area when wrapping the caption; the inline link uses it on the last line.
+const sourceLinkStyles = `summary.source-summary{--jump-width:1.75rem;padding-inline-end:var(--jump-width);min-height:1.5rem;overflow-wrap:anywhere;cursor:pointer}
+summary.source-summary>.source-jump{display:inline-grid;place-items:center;vertical-align:middle;width:var(--jump-width);height:1.5rem;margin-inline-end:calc(0px - var(--jump-width))}
+.source-jump:focus-visible{outline:2px solid currentColor;outline-offset:1px}`;
+module.exports = { safeSourceUrl, sourceAt, sourceAnchor, sourceSummary, sourceLinkStyles };
+//# sourceMappingURL=source_navigation.js.map
+
+/***/ },
+
+/***/ 552
+(__unused_webpack_module, exports, __webpack_require__) {
+
+"use strict";
+
+// Copyright 2026 The Lynx Authors. All rights reserved.
+// Licensed under the Apache License Version 2.0.
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.geckoDownloadFile = geckoDownloadFile;
+exports.checkGeckoPageAssociations = checkGeckoPageAssociations;
+exports.checkSourcePreparation = checkSourcePreparation;
+exports.discardOptedOutSources = discardOptedOutSources;
+const path_1 = __webpack_require__(6928);
+const page_metadata_1 = __webpack_require__(5488);
+const frontend_coverage_1 = __webpack_require__(6404);
+/** Use a binary suffix: Chrome ignores download names on file:// and previews .js files. */
+function geckoDownloadFile(artifact) {
+    if (!/^[a-f0-9]{64}$/.test(artifact.sha256))
+        return undefined;
+    const name = path_1.posix.basename(artifact.path).replace(/[<>:"\\|?*\x00-\x1f]/g, '_');
+    return `gecko-artifacts/${artifact.sha256}/${!name || name === '.' || name === '..' ? 'artifact' : name}.bin`;
+}
+const scmMapFailureStages = ['provenance', 'download', 'archive', 'match', 'validation'];
+const kinds = ['frontend', 'lynx'];
+const nonempty = (value) => typeof value === 'string' && value.trim().length > 0;
+/** Validate the saved identity, not the directory spelling returned by a Gecko lookup.
+ * A partially observed or conflicting Trace tuple cannot disprove an independently verified association. */
+function checkGeckoPageAssociations(resources, pages = []) {
+    if (!resources?.length)
+        return;
+    const byInstance = new Map();
+    for (const page of pages) {
+        if (page.instanceId < 0)
+            continue;
+        const group = byInstance.get(page.instanceId);
+        if (group)
+            group.push(page);
+        else
+            byInstance.set(page.instanceId, [page]);
+    }
+    for (const r of resources) {
+        if (!('instances' in r))
+            continue;
+        for (const scope of r.instances ?? []) {
+            const candidates = (byInstance.get(scope.instanceId) ?? []).filter((p) => scope.processUpid === undefined || (p.processUpid ?? p.resourceProcessUpid) === scope.processUpid);
+            if (candidates.length > 1 && scope.processUpid === undefined)
+                throw new Error(`Gecko instance ${scope.instanceId} is ambiguous; preserve processUpid from the preflight worklist.`);
+            for (const p of candidates) {
+                const { gecko_channel, gecko_bundle, res_version } = p.metadata ?? {};
+                if (!gecko_channel || !gecko_bundle || !res_version)
+                    continue;
+                const expected = (0, page_metadata_1.geckoTupleKey)({ gecko_channel, gecko_bundle, res_version });
+                if (expected !== (0, page_metadata_1.geckoTupleKey)(r))
+                    throw new Error(`Gecko acquisition tuple ${(0, page_metadata_1.geckoTupleKey)(r)} does not match instance ${p.instanceId} (upid ${p.processUpid ?? p.resourceProcessUpid ?? '?'}): expected ${expected}. Preserve the page-metadata worklist identity in source-preparation.json; data.bundle is only a lookup directory.`);
+            }
+        }
+    }
+}
+function checkSourcePreparation(value, phase, manifests, result) {
+    const fail = (message) => {
+        throw new Error(`Source preparation blocked: ${message}`);
+    };
+    if (!value || value.version !== 1) {
+        fail('provide --source-preparation <json> with frontend and lynx decisions; missing input is not an opt-out.');
+    }
+    const ledger = value;
+    if (ledger.gecko) {
+        const { region, resources } = ledger.gecko;
+        if (!Array.isArray(resources) || (region !== undefined && region !== 'cn' && region !== 'row')) {
+            fail('invalid Gecko worklist or region.');
+        }
+        const artifacts = manifests.frontend?.artifacts ?? result?.frontendSources?.artifacts ?? [];
+        const offlineReport = phase === 'report' && ledger === result?.sourcePreparation && !manifests.frontend && !manifests.lynx;
+        const seen = new Set();
+        for (const entry of resources) {
+            if (!entry || ![entry.gecko_channel, entry.gecko_bundle, entry.res_version].every(nonempty)) {
+                fail('incomplete Gecko tuple; keep res_version as text.');
+            }
+            const key = (0, page_metadata_1.geckoTupleKey)(entry);
+            if (seen.has(key))
+                fail('duplicate Gecko resource decision.');
+            seen.add(key);
+            const reject = (message) => fail(`Gecko ${entry.gecko_channel}/${entry.gecko_bundle}@${entry.res_version}: ${message}`);
+            if (entry.state === 'skipped') {
+                // Only for ledgers produced before failures were recorded automatically.
+                if (!nonempty(entry.userStatement) ||
+                    (ledger.frontend?.state !== 'opted-out' && artifacts.some((a) => a.projectId === entry.projectId)))
+                    reject('legacy skip requires the recorded user decision and no active artifacts for this release.');
+                continue;
+            }
+            if (entry.state !== 'prepared' && entry.state !== 'partial' && entry.state !== 'failed') {
+                reject('finish the acquisition or record its failure before analysis.');
+                continue;
+            }
+            const legacyReport = offlineReport && entry.state === 'prepared' && entry.instances === undefined && entry.artifacts === undefined;
+            if (!legacyReport &&
+                (!Array.isArray(entry.instances) ||
+                    entry.instances.some((scope) => !scope ||
+                        !Number.isSafeInteger(scope.instanceId) ||
+                        scope.instanceId < 0 ||
+                        (scope.processUpid !== undefined && (!Number.isSafeInteger(scope.processUpid) || scope.processUpid < 0)))))
+                reject('record the associated instances, or an empty list when none can be verified.');
+            if (entry.state === 'failed') {
+                const { error } = entry;
+                if (!error ||
+                    !nonempty(error.stage) ||
+                    !nonempty(error.message) ||
+                    (error.attemptedRegions !== undefined &&
+                        (!Array.isArray(error.attemptedRegions) ||
+                            error.attemptedRegions.some((value) => value !== 'cn' && value !== 'row'))))
+                    reject('record the failing step and actual error message.');
+                continue;
+            }
+            if (!region ||
+                !nonempty(entry.projectId) ||
+                (!legacyReport &&
+                    (!Array.isArray(entry.artifacts) ||
+                        !entry.artifacts.some((item) => item?.kind === 'template') ||
+                        !entry.artifacts.some((item) => item?.kind === 'javascript') ||
+                        entry.artifacts.some((item) => !item ||
+                            !['template', 'javascript', 'sourcemap'].includes(item.kind) ||
+                            !nonempty(item.path) ||
+                            (item.jsPath !== undefined && (item.kind !== 'sourcemap' || !nonempty(item.jsPath))) ||
+                            !Number.isSafeInteger(item.sizeBytes) ||
+                            item.sizeBytes <= 0 ||
+                            typeof item.sha256 !== 'string' ||
+                            !/^[a-f0-9]{64}$/.test(item.sha256) ||
+                            (item.localFile !== undefined &&
+                                (!nonempty(item.localFile) || !(0, path_1.isAbsolute)(item.localFile) || item.localFile.includes('\0'))))))) {
+                reject('full or partial acquisition requires the resolved region, project ID and downloaded artifact inventory.');
+            }
+            if (entry.state === 'partial' || !offlineReport) {
+                const javascript = new Set(entry.artifacts.filter((a) => a.kind === 'javascript').map((a) => a.path));
+                const maps = new Set();
+                for (const artifact of entry.artifacts) {
+                    if (artifact.kind !== 'sourcemap')
+                        continue;
+                    const js = artifact.jsPath ?? (artifact.path.endsWith('.map') ? artifact.path.slice(0, -4) : '');
+                    if (!javascript.has(js) || maps.has(js))
+                        reject('associate each SourceMap with one downloaded JS path.');
+                    maps.add(js);
+                }
+                const failures = new Set();
+                if (entry.state === 'partial') {
+                    if (!Array.isArray(entry.sourceMapFailures) || !entry.sourceMapFailures.length)
+                        reject('partial acquisition requires SourceMap failures.');
+                    for (const failure of entry.sourceMapFailures) {
+                        if (!failure ||
+                            !javascript.has(failure.jsPath) ||
+                            maps.has(failure.jsPath) ||
+                            failures.has(failure.jsPath) ||
+                            !nonempty(failure.gecko?.status) ||
+                            failure.gecko.status === 'ready' ||
+                            (failure.gecko.releaseId !== undefined && !nonempty(failure.gecko.releaseId)) ||
+                            (failure.gecko.message !== undefined && !nonempty(failure.gecko.message)) ||
+                            !failure.scm ||
+                            !scmMapFailureStages.includes(failure.scm.stage) ||
+                            !nonempty(failure.scm.message) ||
+                            (failure.scm.repo !== undefined && !nonempty(failure.scm.repo)) ||
+                            (failure.scm.version !== undefined && !nonempty(failure.scm.version)) ||
+                            (failure.scm.stage !== 'provenance' && (!failure.scm.repo || !failure.scm.version)))
+                            reject('record the Gecko status and exact SCM fallback failure for each missing SourceMap.');
+                        failures.add(failure.jsPath);
+                    }
+                }
+                if (maps.size + failures.size !== javascript.size)
+                    reject('each downloaded JS requires its verified SourceMap or a recorded SCM fallback failure in a partial acquisition.');
+            }
+            if (ledger.frontend?.state !== 'opted-out') {
+                const scoped = artifacts.filter((a) => a.projectId === entry.projectId);
+                if (ledger.frontend?.state !== 'prepared' ||
+                    !scoped.length ||
+                    !scoped.every((a) => Array.isArray(a.snapshotBindings))) {
+                    reject('register the downloaded scripts with snapshot-scoped bindings.');
+                }
+            }
+        }
+        if (phase === 'report')
+            checkGeckoPageAssociations(resources, result?.pages);
+    }
+    for (const kind of kinds) {
+        const decision = ledger[kind];
+        const manifest = manifests[kind];
+        const previous = result?.sourcePreparation?.[kind];
+        const savedProjects = result?.frontendSources?.projects?.filter((project) => Boolean(project.lynx) === (kind === 'lynx'));
+        if (!decision || !['prepared', 'not-provided', 'opted-out', 'pending', 'aborted'].includes(decision.state)) {
+            fail(`${kind}: missing or invalid decision.`);
+        }
+        if (decision.state === 'pending' || decision.state === 'aborted') {
+            fail(`${kind}: ${decision.state}; resolve the source failure with the user before continuing.`);
+        }
+        if (decision.state === 'not-provided') {
+            if (kind === 'lynx' || manifest || savedProjects?.length || (previous && previous.state !== 'not-provided')) {
+                fail(`${kind}: not-provided cannot replace runtime preparation or a supplied source.`);
+            }
+            continue;
+        }
+        if (decision.state === 'opted-out') {
+            if (!nonempty(decision.userStatement) || !nonempty(decision.reason)) {
+                fail(`${kind}: an opt-out requires the user's actual statement and the affected scope/reason.`);
+            }
+            if (manifest)
+                fail(`${kind}: do not pass a manifest for an opted-out source group.`);
+            continue;
+        }
+        if (!nonempty(decision.manifestDigest))
+            fail(`${kind}: prepared requires manifestDigest.`);
+        if (phase === 'report' && (manifests.frontend || manifests.lynx) && !manifest) {
+            fail(`${kind}: pass every prepared group's manifest when refreshing sources, or omit all manifests for offline reuse.`);
+        }
+        if (manifest) {
+            if (manifest.digest !== decision.manifestDigest)
+                fail(`${kind}: manifest digest changed; prepare/recheck it.`);
+            if (!manifest.artifacts.length)
+                fail(`${kind}: prepared requires active artifacts; record an opt-out instead.`);
+        }
+        else if (phase === 'analysis' ||
+            previous?.state !== 'prepared' ||
+            previous.manifestDigest !== decision.manifestDigest ||
+            !savedProjects?.length) {
+            fail(`${kind}: prepared requires its verified manifest (or the same saved report inventory for offline rerender).`);
+        }
+        if (decision.binding && ['pending', 'mismatch'].includes(decision.binding.state)) {
+            if (kind === 'lynx' && decision.binding.state === 'pending') {
+                fail('lynx: binding pending. Check Trace platform against the actual SDK build command first; correct the target or regenerate inputs at the same revision before escalating.');
+            }
+            fail(`${kind}: known binding failure requires the caller's failure interaction before continuing.`);
+        }
+        if (phase === 'report') {
+            const binding = decision.binding;
+            if (!binding || !['verified', 'limited'].includes(binding.state) || !nonempty(binding.reason)) {
+                fail(`${kind}: snapshot binding review is pending or mismatched; complete the caller's failure interaction.`);
+            }
+            if (binding.state === 'limited' &&
+                !['no-locations', 'insufficient-evidence', 'unused-artifacts', 'no-snapshots', 'no-map'].includes(binding.limitation || '')) {
+                fail(`${kind}: limited requires an evidence-gap category; conflicts/acquisition failures are not evidence gaps.`);
+            }
+            const expected = [
+                ...new Set([
+                    ...(result?.snapshots.flatMap((snapshot) => (snapshot.sha256 ? [snapshot.sha256] : [])) || []),
+                    ...Object.values(result?.frontendSources?.snapshots || {}).flatMap((snapshot) => snapshot.sha256 ? [snapshot.sha256] : []),
+                ]),
+            ].sort();
+            if (!Array.isArray(binding.snapshotSha256s) ||
+                binding.snapshotSha256s.some((hash) => !nonempty(hash)) ||
+                JSON.stringify([...new Set(binding.snapshotSha256s)].sort()) !== JSON.stringify(expected)) {
+                fail(`${kind}: binding review must cover the current exported snapshot hashes.`);
+            }
+            if (kind === 'frontend' && result && (manifest || result.frontendSources))
+                (0, frontend_coverage_1.checkFrontendCoverage)(result, ledger, manifest ?? result.frontendSources);
+        }
+    }
+    return structuredClone(ledger);
+}
+/** Remove cached attribution when the user withdraws a whole source group. */
+function discardOptedOutSources(result, ledger) {
+    for (const kind of kinds) {
+        if (ledger[kind].state !== 'opted-out')
+            continue;
+        const warning = `${kind} source assistance opted out by the user: ${ledger[kind].reason}`;
+        if (!result.warnings.includes(warning))
+            result.warnings.push(warning);
+    }
+    const inventory = result.frontendSources;
+    if (!inventory)
+        return;
+    const removed = new Set(inventory.projects
+        ?.filter((project) => ledger[project.lynx ? 'lynx' : 'frontend'].state === 'opted-out')
+        .map((project) => project.id) || []);
+    if (!removed.size)
+        return;
+    const removedScripts = new Set(inventory.artifacts?.filter((artifact) => removed.has(artifact.projectId)).map((artifact) => artifact.script));
+    inventory.projects = inventory.projects?.filter((project) => !removed.has(project.id));
+    inventory.artifacts = inventory.artifacts?.filter((artifact) => !removed.has(artifact.projectId));
+    for (const { locations } of Object.values(inventory.snapshots)) {
+        for (const [key, location] of Object.entries(locations.nodes)) {
+            if (!location.projectId || removed.has(location.projectId))
+                delete locations.nodes[key];
+        }
+        if (locations.chains) {
+            const old = locations.chains;
+            const kept = [
+                ...new Set(Object.values(locations.nodes)
+                    .map((n) => n.chainId)
+                    .filter((id) => id !== undefined)),
+            ];
+            const ids = new Map(kept.map((id, i) => [id, i]));
+            // Several node indices can share a location object in a fresh in-memory report.
+            for (const node of new Set(Object.values(locations.nodes))) {
+                if (node.chainId !== undefined)
+                    node.chainId = ids.get(node.chainId);
+            }
+            locations.chains = kept.map((id) => old[id]);
+        }
+        const bindings = locations.bindings || {};
+        for (const [key, binding] of Object.entries(bindings)) {
+            binding.candidates = binding.candidates.filter((candidate) => !removed.has(candidate.projectId));
+            if (binding.selected && removed.has(binding.selected.projectId))
+                delete binding.selected;
+            if (!binding.candidates.length)
+                delete bindings[key];
+        }
+        const runtimeMatches = locations.runtimeMatches || {};
+        for (const [key, match] of Object.entries(runtimeMatches)) {
+            match.candidates = match.candidates.filter((candidate) => !removedScripts.has(candidate.script));
+            if (match.selected && removedScripts.has(match.selected))
+                delete match.selected;
+            if (!match.candidates.length)
+                delete runtimeMatches[key];
+        }
+    }
+}
+//# sourceMappingURL=source_preparation.js.map
+
+/***/ },
+
 /***/ 1302
 (__unused_webpack_module, exports) {
 
+"use strict";
 
 // Copyright 2026 The Lynx Authors. All rights reserved.
 // Licensed under the Apache License Version 2.0 that can be found in the
@@ -4590,6 +12887,7 @@ exports.TraceProcessorConfig = TraceProcessorConfig;
 /***/ 3642
 (__unused_webpack_module, exports) {
 
+"use strict";
 
 Object.defineProperty(exports, "__esModule", ({ value: true }));
 exports.TraceProcessorException = void 0;
@@ -4619,6 +12917,7 @@ exports.TraceProcessorException = TraceProcessorException;
 /***/ 2676
 (__unused_webpack_module, exports, __webpack_require__) {
 
+"use strict";
 
 // Copyright 2026 The Lynx Authors. All rights reserved.
 // Licensed under the Apache License Version 2.0 that can be found in the
@@ -4866,6 +13165,7 @@ exports.TraceProcessorHttpClient = TraceProcessorHttpClient;
 /***/ 2158
 (__unused_webpack_module, exports, __webpack_require__) {
 
+"use strict";
 
 // Copyright 2026 The Lynx Authors. All rights reserved.
 // Licensed under the Apache License Version 2.0 that can be found in the
@@ -4896,6 +13196,7 @@ exports["default"] = trace_processor_2.TraceProcessor;
 /***/ 5943
 (module, __unused_webpack_exports, __webpack_require__) {
 
+"use strict";
 /*eslint-disable block-scoped-var, id-length, no-control-regex, no-magic-numbers, no-mixed-operators, no-prototype-builtins, no-redeclare, no-shadow, no-var, sort-vars, default-case, jsdoc/require-param*/
 
 
@@ -31408,6 +39709,7 @@ module.exports = $root;
 /***/ 185
 (__unused_webpack_module, exports, __webpack_require__) {
 
+"use strict";
 
 // Copyright 2026 The Lynx Authors. All rights reserved.
 // Licensed under the Apache License Version 2.0 that can be found in the
@@ -31614,6 +39916,7 @@ exports.QueryResultIterator = QueryResultIterator;
 /***/ 3184
 (__unused_webpack_module, exports, __webpack_require__) {
 
+"use strict";
 
 // Copyright 2026 The Lynx Authors. All rights reserved.
 // Licensed under the Apache License Version 2.0 that can be found in the
@@ -31786,6 +40089,7 @@ async function waitForServer(url, timeoutSeconds) {
 /***/ 3062
 (__unused_webpack_module, exports, __webpack_require__) {
 
+"use strict";
 
 // Copyright 2026 The Lynx Authors. All rights reserved.
 // Licensed under the Apache License Version 2.0 that can be found in the
@@ -32035,9 +40339,28 @@ TraceProcessor.Row = query_result_iterator_1.Row;
 
 /***/ },
 
+/***/ 5488
+(__unused_webpack_module, exports) {
+
+"use strict";
+
+// Copyright 2026 The Lynx Authors. All rights reserved.
+// Licensed under the Apache License Version 2.0.
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.PAGE_METADATA_FIELDS = void 0;
+exports.geckoTupleKey = geckoTupleKey;
+exports.PAGE_METADATA_FIELDS = ['page_id', 'gecko_channel', 'gecko_bundle', 'res_version'];
+function geckoTupleKey({ gecko_channel, gecko_bundle, res_version }) {
+    return JSON.stringify([gecko_channel, gecko_bundle, res_version]);
+}
+//# sourceMappingURL=page_metadata.js.map
+
+/***/ },
+
 /***/ 7309
 (__unused_webpack_module, exports) {
 
+"use strict";
 
 // Copyright 2026 The Lynx Authors. All rights reserved.
 // Licensed under the Apache License Version 2.0 that can be found in the
@@ -32052,6 +40375,7 @@ exports.NS_TO_MS = 1000000;
 /***/ 9969
 (__unused_webpack_module, exports, __webpack_require__) {
 
+"use strict";
 
 // Copyright 2026 The Lynx Authors. All rights reserved.
 // Licensed under the Apache License Version 2.0 that can be found in the
@@ -32183,6 +40507,7 @@ function getTreeStyleTraceEvents(traces) {
 /***/ 6331
 (__unused_webpack_module, exports) {
 
+"use strict";
 
 // Copyright 2026 The Lynx Authors. All rights reserved.
 // Licensed under the Apache License Version 2.0 that can be found in the
@@ -32287,6 +40612,7 @@ function parseTraceEvent(query) {
 /***/ 6239
 (__unused_webpack_module, exports, __webpack_require__) {
 
+"use strict";
 
 // Copyright 2026 The Lynx Authors. All rights reserved.
 // Licensed under the Apache License Version 2.0 that can be found in the
@@ -32380,6 +40706,7 @@ async function getReadableTrace(tp, traces) {
 /***/ 2219
 (__unused_webpack_module, exports, __webpack_require__) {
 
+"use strict";
 
 // Copyright 2026 The Lynx Authors. All rights reserved.
 // Licensed under the Apache License Version 2.0 that can be found in the
@@ -32426,12 +40753,17 @@ const crypto = __importStar(__webpack_require__(6982));
 const fs = __importStar(__webpack_require__(9896));
 const os = __importStar(__webpack_require__(857));
 const path = __importStar(__webpack_require__(6928));
+const url_1 = __webpack_require__(7016);
 const node_fetch_1 = __importDefault(__webpack_require__(5287));
 const trace_processor_1 = __importStar(__webpack_require__(2158));
+const trace_url_1 = __webpack_require__(1338);
 const binaryCache = new Map();
 class TraceQuery {
     constructor() {
         this.traceFileCache = new Map();
+    }
+    get sourceTracePath() {
+        return this.sourceTrace?.file;
     }
     /**
      * Initialize the trace processor with the given trace path
@@ -32450,19 +40782,9 @@ class TraceQuery {
                 uniquePort: true,
                 loadTimeout: 30,
             });
-            // Check if trace_url is a local file path
-            let traceFile;
-            if (this.isLocalFilePath(tracePath)) {
-                if (!fs.existsSync(tracePath)) {
-                    throw new Error(`Trace file does not exist: ${tracePath}`);
-                }
-                traceFile = tracePath;
-            }
-            else {
-                // Download trace file and get local path
-                traceFile = await this.downloadTraceFile(tracePath);
-            }
-            this.traceProcessor = await trace_processor_1.default.create(traceFile, undefined, config);
+            const source = await this.resolveTraceSource(tracePath);
+            this.traceProcessor = await trace_processor_1.default.create(source.file, undefined, config);
+            this.sourceTrace = source;
         }
         catch (error) {
             console.error('Error initializing TraceProcessor:', error);
@@ -32698,32 +41020,15 @@ class TraceQuery {
             throw new Error(`Error verifying downloaded file: ${error}`);
         }
     }
-    /**
-     * Extract the actual trace URL from a potentially encoded URL
-     */
-    getTraceUrl(url) {
-        try {
-            const parsed = new URL(url);
-            // Search from query parameters
-            const urlParam = parsed.searchParams.get('url');
-            if (urlParam) {
-                return decodeURIComponent(urlParam);
-            }
-            // Search from fragment
-            const queryUrlIndex = url.indexOf('?');
-            if (queryUrlIndex !== -1) {
-                const queryString = url.substring(queryUrlIndex + 1);
-                const params = new URLSearchParams(queryString);
-                const encodedUrl = params.get('url');
-                if (encodedUrl) {
-                    return decodeURIComponent(encodedUrl);
-                }
-            }
-            return url;
-        }
-        catch {
-            return url;
-        }
+    /** Materialize exactly the same input for analysis or report-only packaging. */
+    async resolveTraceSource(input) {
+        const sourceUrl = (0, trace_url_1.traceDownloadUrl)(input);
+        if (sourceUrl)
+            return { file: await this.downloadTraceFile(sourceUrl), sourceUrl };
+        const file = path.resolve(/^file:\/\//i.test(input) ? (0, url_1.fileURLToPath)(input) : input);
+        if (!fs.statSync(file, { throwIfNoEntry: false })?.isFile())
+            throw new Error(`Trace file does not exist: ${input}`);
+        return { file };
     }
     /**
      * Generate a temporary path for a trace file based on its URL
@@ -32754,23 +41059,6 @@ class TraceQuery {
         await this.downloadFile(url, filePath);
     }
     /**
-     * Check if a path is a local file path
-     */
-    isLocalFilePath(path) {
-        // Check if path is a valid local file path by checking for protocol
-        try {
-            // First decode the URL to handle encoded characters
-            const decodedPath = decodeURI(path);
-            // If it's a valid URL with protocol, it's not a local file
-            new URL(decodedPath);
-            return false;
-        }
-        catch {
-            // If URL parsing fails, treat it as a local file path
-            return true;
-        }
-    }
-    /**
      * Download a trace file and return its local path
      */
     async downloadTraceFile(url) {
@@ -32778,11 +41066,10 @@ class TraceQuery {
         if (this.traceFileCache.has(url)) {
             return this.traceFileCache.get(url);
         }
-        const traceUrl = this.getTraceUrl(url);
-        if (!this.urlToFilenameExist(traceUrl)) {
-            await this.downloadTrace(traceUrl);
+        if (!this.urlToFilenameExist(url)) {
+            await this.downloadTrace(url);
         }
-        const traceFilePath = this.traceTmpPath(traceUrl);
+        const traceFilePath = this.traceTmpPath(url);
         // Cache the trace file path
         this.traceFileCache.set(url, traceFilePath);
         return traceFilePath;
@@ -32836,9 +41123,57 @@ exports.TraceQuery = TraceQuery;
 
 /***/ },
 
+/***/ 1338
+(__unused_webpack_module, exports) {
+
+"use strict";
+
+// Copyright 2026 The Lynx Authors. All rights reserved.
+// Licensed under the Apache License Version 2.0.
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.traceDownloadUrl = traceDownloadUrl;
+exports.traceViewerUrl = traceViewerUrl;
+const viewer = new URL('https://lynx.bytedance.net/trace/');
+function downloadParameter(search) {
+    // Older share links append the download URL verbatim. If it carries its own
+    // query, keep the entire trailing URL (including '&', '+' and percent escapes).
+    const raw = /(?:^\?|&)url=(https?:\/\/[^&]*)/i.exec(search);
+    if (raw)
+        return raw[1].includes('?') ? search.slice(search.indexOf('=', raw.index) + 1) : raw[1];
+    return new URLSearchParams(search).get('url');
+}
+/** A download URL is opaque: its own query (even a parameter called "url") belongs to the file server. */
+function traceDownloadUrl(input) {
+    if (!/^https?:\/\//i.test(input))
+        return undefined;
+    const outer = new URL(input);
+    const hashRoute = outer.hash.startsWith('#!/');
+    const viewerPage = (outer.origin === viewer.origin && /^\/trace\/?$/.test(outer.pathname)) ||
+        (outer.hostname === 'ui.perfetto.dev' && outer.pathname === '/');
+    if (!hashRoute && !viewerPage)
+        return outer.href;
+    // The viewer router gives fragment arguments precedence over the ordinary query.
+    // URLSearchParams decodes the outer parameter once; a second decode would change
+    // escaped bytes in the download path or its signature.
+    const nested = (hashRoute ? downloadParameter(new URL(outer.hash.slice(2), outer.origin).search) : null) ??
+        downloadParameter(outer.search);
+    if (!nested || !/^https?:\/\//i.test(nested))
+        throw new Error('Expected an HTTP(S) Trace download URL in the viewer’s "url" parameter.');
+    return new URL(nested).href;
+}
+function traceViewerUrl(sourceUrl) {
+    if (!sourceUrl || !/^https?:\/\//i.test(sourceUrl))
+        return undefined;
+    return `${viewer}#!/?hide=true&from=upload&url=${encodeURIComponent(sourceUrl)}`;
+}
+//# sourceMappingURL=trace_url.js.map
+
+/***/ },
+
 /***/ 6156
 (module) {
 
+"use strict";
 module.exports = require("./hook.cjs");
 
 /***/ },
@@ -32846,6 +41181,7 @@ module.exports = require("./hook.cjs");
 /***/ 181
 (module) {
 
+"use strict";
 module.exports = require("buffer");
 
 /***/ },
@@ -32853,6 +41189,7 @@ module.exports = require("buffer");
 /***/ 5317
 (module) {
 
+"use strict";
 module.exports = require("child_process");
 
 /***/ },
@@ -32860,6 +41197,7 @@ module.exports = require("child_process");
 /***/ 6982
 (module) {
 
+"use strict";
 module.exports = require("crypto");
 
 /***/ },
@@ -32867,6 +41205,7 @@ module.exports = require("crypto");
 /***/ 4434
 (module) {
 
+"use strict";
 module.exports = require("events");
 
 /***/ },
@@ -32874,6 +41213,7 @@ module.exports = require("events");
 /***/ 9896
 (module) {
 
+"use strict";
 module.exports = require("fs");
 
 /***/ },
@@ -32881,6 +41221,7 @@ module.exports = require("fs");
 /***/ 9278
 (module) {
 
+"use strict";
 module.exports = require("net");
 
 /***/ },
@@ -32888,13 +41229,31 @@ module.exports = require("net");
 /***/ 4573
 (module) {
 
+"use strict";
 module.exports = require("node:buffer");
+
+/***/ },
+
+/***/ 1421
+(module) {
+
+"use strict";
+module.exports = require("node:child_process");
+
+/***/ },
+
+/***/ 7598
+(module) {
+
+"use strict";
+module.exports = require("node:crypto");
 
 /***/ },
 
 /***/ 3024
 (module) {
 
+"use strict";
 module.exports = require("node:fs");
 
 /***/ },
@@ -32902,6 +41261,7 @@ module.exports = require("node:fs");
 /***/ 7067
 (module) {
 
+"use strict";
 module.exports = require("node:http");
 
 /***/ },
@@ -32909,6 +41269,7 @@ module.exports = require("node:http");
 /***/ 4708
 (module) {
 
+"use strict";
 module.exports = require("node:https");
 
 /***/ },
@@ -32916,6 +41277,7 @@ module.exports = require("node:https");
 /***/ 7030
 (module) {
 
+"use strict";
 module.exports = require("node:net");
 
 /***/ },
@@ -32923,6 +41285,7 @@ module.exports = require("node:net");
 /***/ 6760
 (module) {
 
+"use strict";
 module.exports = require("node:path");
 
 /***/ },
@@ -32930,6 +41293,7 @@ module.exports = require("node:path");
 /***/ 1708
 (module) {
 
+"use strict";
 module.exports = require("node:process");
 
 /***/ },
@@ -32937,6 +41301,7 @@ module.exports = require("node:process");
 /***/ 7075
 (module) {
 
+"use strict";
 module.exports = require("node:stream");
 
 /***/ },
@@ -32944,6 +41309,7 @@ module.exports = require("node:stream");
 /***/ 7830
 (module) {
 
+"use strict";
 module.exports = require("node:stream/web");
 
 /***/ },
@@ -32951,6 +41317,7 @@ module.exports = require("node:stream/web");
 /***/ 3136
 (module) {
 
+"use strict";
 module.exports = require("node:url");
 
 /***/ },
@@ -32958,6 +41325,7 @@ module.exports = require("node:url");
 /***/ 7975
 (module) {
 
+"use strict";
 module.exports = require("node:util");
 
 /***/ },
@@ -32965,6 +41333,7 @@ module.exports = require("node:util");
 /***/ 8522
 (module) {
 
+"use strict";
 module.exports = require("node:zlib");
 
 /***/ },
@@ -32972,6 +41341,7 @@ module.exports = require("node:zlib");
 /***/ 857
 (module) {
 
+"use strict";
 module.exports = require("os");
 
 /***/ },
@@ -32979,6 +41349,7 @@ module.exports = require("os");
 /***/ 6928
 (module) {
 
+"use strict";
 module.exports = require("path");
 
 /***/ },
@@ -32986,14 +41357,97 @@ module.exports = require("path");
 /***/ 932
 (module) {
 
+"use strict";
 module.exports = require("process");
+
+/***/ },
+
+/***/ 7016
+(module) {
+
+"use strict";
+module.exports = require("url");
 
 /***/ },
 
 /***/ 8167
 (module) {
 
+"use strict";
 module.exports = require("worker_threads");
+
+/***/ },
+
+/***/ 8646
+(module) {
+
+var ge=Object.create;var N=Object.defineProperty;var ce=Object.getOwnPropertyDescriptor;var pe=Object.getOwnPropertyNames;var de=Object.getPrototypeOf,fe=Object.prototype.hasOwnProperty;var G=(d,c)=>()=>(c||d((c={exports:{}}).exports,c),c.exports),he=(d,c)=>{for(var x in c)N(d,x,{get:c[x],enumerable:!0})},ee=(d,c,x,E)=>{if(c&&typeof c=="object"||typeof c=="function")for(let w of pe(c))!fe.call(d,w)&&w!==x&&N(d,w,{get:()=>c[w],enumerable:!(E=ce(c,w))||E.enumerable});return d};var ye=(d,c,x)=>(x=d!=null?ge(de(d)):{},ee(c||!d||!d.__esModule?N(x,"default",{value:d,enumerable:!0}):x,d)),me=d=>ee(N({},"__esModule",{value:!0}),d);var ne=G(($e,te)=>{"use strict";/*! PrismJS 1.30.0 · core, markup, clike, javascript, jsx, typescript, tsx
+MIT LICENSE
+
+Copyright (c) 2012 Lea Verou
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+*/te.exports=function(d,c,x,E,w){var C=typeof d<"u"?d:typeof x<"u"&&self instanceof x?self:{},l=function(i){var h=/(?:^|\s)lang(?:uage)?-([\w-]+)(?=\s|$)/i,m=0,k={},n={manual:i.Prism&&i.Prism.manual,disableWorkerMessageHandler:i.Prism&&i.Prism.disableWorkerMessageHandler,util:{encode:function t(e){return e instanceof F?new F(e.type,t(e.content),e.alias):Array.isArray(e)?e.map(t):e.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/\u00a0/g," ")},type:function(t){return Object.prototype.toString.call(t).slice(8,-1)},objId:function(t){return t.__id||Object.defineProperty(t,"__id",{value:++m}),t.__id},clone:function t(e,r){var a,s;switch(r=r||{},n.util.type(e)){case"Object":if(s=n.util.objId(e),r[s])return r[s];for(var u in a={},r[s]=a,e)e.hasOwnProperty(u)&&(a[u]=t(e[u],r));return a;case"Array":return s=n.util.objId(e),r[s]?r[s]:(a=[],r[s]=a,e.forEach(function(o,p){a[p]=t(o,r)}),a);default:return e}},getLanguage:function(t){for(;t;){var e=h.exec(t.className);if(e)return e[1].toLowerCase();t=t.parentElement}return"none"},setLanguage:function(t,e){t.className=t.className.replace(RegExp(h,"gi"),""),t.classList.add("language-"+e)},currentScript:function(){if(typeof c>"u")return null;if(c.currentScript&&c.currentScript.tagName==="SCRIPT")return c.currentScript;try{throw new Error}catch(a){var t=(/at [^(\r\n]*\((.*):[^:]+:[^:]+\)$/i.exec(a.stack)||[])[1];if(t){var e=c.getElementsByTagName("script");for(var r in e)if(e[r].src==t)return e[r]}return null}},isActive:function(t,e,r){for(var a="no-"+e;t;){var s=t.classList;if(s.contains(e))return!0;if(s.contains(a))return!1;t=t.parentElement}return!!r}},languages:{plain:k,plaintext:k,text:k,txt:k,extend:function(t,e){var r=n.util.clone(n.languages[t]);for(var a in e)r[a]=e[a];return r},insertBefore:function(t,e,r,a){var s=(a=a||n.languages)[t],u={};for(var o in s)if(s.hasOwnProperty(o)){if(o==e)for(var p in r)r.hasOwnProperty(p)&&(u[p]=r[p]);r.hasOwnProperty(o)||(u[o]=s[o])}var A=a[t];return a[t]=u,n.languages.DFS(n.languages,function(b,R){R===A&&b!=t&&(this[b]=u)}),u},DFS:function t(e,r,a,s){s=s||{};var u=n.util.objId;for(var o in e)if(e.hasOwnProperty(o)){r.call(e,o,e[o],a||o);var p=e[o],A=n.util.type(p);A!=="Object"||s[u(p)]?A!=="Array"||s[u(p)]||(s[u(p)]=!0,t(p,r,o,s)):(s[u(p)]=!0,t(p,r,null,s))}}},plugins:{},highlightAll:function(t,e){n.highlightAllUnder(c,t,e)},highlightAllUnder:function(t,e,r){var a={callback:r,container:t,selector:'code[class*="language-"], [class*="language-"] code, code[class*="lang-"], [class*="lang-"] code'};n.hooks.run("before-highlightall",a),a.elements=Array.prototype.slice.apply(a.container.querySelectorAll(a.selector)),n.hooks.run("before-all-elements-highlight",a);for(var s,u=0;s=a.elements[u++];)n.highlightElement(s,e===!0,a.callback)},highlightElement:function(t,e,r){var a=n.util.getLanguage(t),s=n.languages[a];n.util.setLanguage(t,a);var u=t.parentElement;u&&u.nodeName.toLowerCase()==="pre"&&n.util.setLanguage(u,a);var o={element:t,language:a,grammar:s,code:t.textContent};function p(b){o.highlightedCode=b,n.hooks.run("before-insert",o),o.element.innerHTML=o.highlightedCode,n.hooks.run("after-highlight",o),n.hooks.run("complete",o),r&&r.call(o.element)}if(n.hooks.run("before-sanity-check",o),(u=o.element.parentElement)&&u.nodeName.toLowerCase()==="pre"&&!u.hasAttribute("tabindex")&&u.setAttribute("tabindex","0"),!o.code)return n.hooks.run("complete",o),void(r&&r.call(o.element));if(n.hooks.run("before-highlight",o),o.grammar)if(e&&i.Worker){var A=new Worker(n.filename);A.onmessage=function(b){p(b.data)},A.postMessage(JSON.stringify({language:o.language,code:o.code,immediateClose:!0}))}else p(n.highlight(o.code,o.grammar,o.language));else p(n.util.encode(o.code))},highlight:function(t,e,r){var a={code:t,grammar:e,language:r};if(n.hooks.run("before-tokenize",a),!a.grammar)throw new Error('The language "'+a.language+'" has no grammar.');return a.tokens=n.tokenize(a.code,a.grammar),n.hooks.run("after-tokenize",a),F.stringify(n.util.encode(a.tokens),a.language)},tokenize:function(t,e){var r=e.rest;if(r){for(var a in r)e[a]=r[a];delete e.rest}var s=new v;return f(s,s.head,t),y(t,s,e,s.head,0),function(u){for(var o=[],p=u.head.next;p!==u.tail;)o.push(p.value),p=p.next;return o}(s)},hooks:{all:{},add:function(t,e){var r=n.hooks.all;r[t]=r[t]||[],r[t].push(e)},run:function(t,e){var r=n.hooks.all[t];if(r&&r.length)for(var a,s=0;a=r[s++];)a(e)}},Token:F};function F(t,e,r,a){this.type=t,this.content=e,this.alias=r,this.length=0|(a||"").length}function g(t,e,r,a){t.lastIndex=e;var s=t.exec(r);if(s&&a&&s[1]){var u=s[1].length;s.index+=u,s[0]=s[0].slice(u)}return s}function y(t,e,r,a,s,u){for(var o in r)if(r.hasOwnProperty(o)&&r[o]){var p=r[o];p=Array.isArray(p)?p:[p];for(var A=0;A<p.length;++A){if(u&&u.cause==o+","+A)return;var b=p[A],R=b.inside,X=!!b.lookbehind,K=!!b.greedy,le=b.alias;if(K&&!b.pattern.global){var oe=b.pattern.toString().match(/[imsuy]*$/)[0];b.pattern=RegExp(b.pattern.source,oe+"g")}for(var Q=b.pattern||b,$=a.next,S=s;$!==e.tail&&!(u&&S>=u.reach);S+=$.value.length,$=$.next){var B=$.value;if(e.length>t.length)return;if(!(B instanceof F)){var _,L=1;if(K){if(!(_=g(Q,S,t,X))||_.index>=t.length)break;var Z=_.index,ue=_.index+_[0].length,P=S;for(P+=$.value.length;Z>=P;)P+=($=$.next).value.length;if(S=P-=$.value.length,$.value instanceof F)continue;for(var O=$;O!==e.tail&&(P<ue||typeof O.value=="string");O=O.next)L++,P+=O.value.length;L--,B=t.slice(S,P),_.index-=S}else if(!(_=g(Q,0,B,X)))continue;Z=_.index;var D=_[0],H=B.slice(0,Z),V=B.slice(Z+D.length),J=S+B.length;u&&J>u.reach&&(u.reach=J);var T=$.prev;if(H&&(T=f(e,T,H),S+=H.length),z(e,T,L),$=f(e,T,new F(o,R?n.tokenize(D,R):D,le,D)),V&&f(e,$,V),L>1){var U={cause:o+","+A,reach:J};y(t,e,r,$.prev,S,U),u&&U.reach>u.reach&&(u.reach=U.reach)}}}}}}function v(){var t={value:null,prev:null,next:null},e={value:null,prev:t,next:null};t.next=e,this.head=t,this.tail=e,this.length=0}function f(t,e,r){var a=e.next,s={value:r,prev:e,next:a};return e.next=s,a.prev=s,t.length++,s}function z(t,e,r){for(var a=e.next,s=0;s<r&&a!==t.tail;s++)a=a.next;e.next=a,a.prev=e,t.length-=s}if(i.Prism=n,F.stringify=function t(e,r){if(typeof e=="string")return e;if(Array.isArray(e)){var a="";return e.forEach(function(A){a+=t(A,r)}),a}var s={type:e.type,content:t(e.content,r),tag:"span",classes:["token",e.type],attributes:{},language:r},u=e.alias;u&&(Array.isArray(u)?Array.prototype.push.apply(s.classes,u):s.classes.push(u)),n.hooks.run("wrap",s);var o="";for(var p in s.attributes)o+=" "+p+'="'+(s.attributes[p]||"").replace(/"/g,"&quot;")+'"';return"<"+s.tag+' class="'+s.classes.join(" ")+'"'+o+">"+s.content+"</"+s.tag+">"},!i.document)return i.addEventListener&&(n.disableWorkerMessageHandler||i.addEventListener("message",function(t){var e=JSON.parse(t.data),r=e.language,a=e.code,s=e.immediateClose;i.postMessage(n.highlight(a,n.languages[r],r)),s&&i.close()},!1)),n;var j=n.util.currentScript();function I(){n.manual||n.highlightAll()}if(j&&(n.filename=j.src,j.hasAttribute("data-manual")&&(n.manual=!0)),!n.manual){var Y=c.readyState;Y==="loading"||Y==="interactive"&&j&&j.defer?c.addEventListener("DOMContentLoaded",I):d.requestAnimationFrame?d.requestAnimationFrame(I):d.setTimeout(I,16)}return n}(C);return typeof w<"u"&&w.exports&&(w.exports=l),typeof E<"u"&&(E.Prism=l),l.languages.markup={comment:{pattern:/<!--(?:(?!<!--)[\s\S])*?-->/,greedy:!0},prolog:{pattern:/<\?[\s\S]+?\?>/,greedy:!0},doctype:{pattern:/<!DOCTYPE(?:[^>"'[\]]|"[^"]*"|'[^']*')+(?:\[(?:[^<"'\]]|"[^"]*"|'[^']*'|<(?!!--)|<!--(?:[^-]|-(?!->))*-->)*\]\s*)?>/i,greedy:!0,inside:{"internal-subset":{pattern:/(^[^\[]*\[)[\s\S]+(?=\]>$)/,lookbehind:!0,greedy:!0,inside:null},string:{pattern:/"[^"]*"|'[^']*'/,greedy:!0},punctuation:/^<!|>$|[[\]]/,"doctype-tag":/^DOCTYPE/i,name:/[^\s<>'"]+/}},cdata:{pattern:/<!\[CDATA\[[\s\S]*?\]\]>/i,greedy:!0},tag:{pattern:/<\/?(?!\d)[^\s>\/=$<%]+(?:\s(?:\s*[^\s>\/=]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s'">=]+(?=[\s>]))|(?=[\s/>])))+)?\s*\/?>/,greedy:!0,inside:{tag:{pattern:/^<\/?[^\s>\/]+/,inside:{punctuation:/^<\/?/,namespace:/^[^\s>\/:]+:/}},"special-attr":[],"attr-value":{pattern:/=\s*(?:"[^"]*"|'[^']*'|[^\s'">=]+)/,inside:{punctuation:[{pattern:/^=/,alias:"attr-equals"},{pattern:/^(\s*)["']|["']$/,lookbehind:!0}]}},punctuation:/\/?>/,"attr-name":{pattern:/[^\s>\/]+/,inside:{namespace:/^[^\s>\/:]+:/}}}},entity:[{pattern:/&[\da-z]{1,8};/i,alias:"named-entity"},/&#x?[\da-f]{1,8};/i]},l.languages.markup.tag.inside["attr-value"].inside.entity=l.languages.markup.entity,l.languages.markup.doctype.inside["internal-subset"].inside=l.languages.markup,l.hooks.add("wrap",function(i){i.type==="entity"&&(i.attributes.title=i.content.replace(/&amp;/,"&"))}),Object.defineProperty(l.languages.markup.tag,"addInlined",{value:function(i,h){var m={};m["language-"+h]={pattern:/(^<!\[CDATA\[)[\s\S]+?(?=\]\]>$)/i,lookbehind:!0,inside:l.languages[h]},m.cdata=/^<!\[CDATA\[|\]\]>$/i;var k={"included-cdata":{pattern:/<!\[CDATA\[[\s\S]*?\]\]>/i,inside:m}};k["language-"+h]={pattern:/[\s\S]+/,inside:l.languages[h]};var n={};n[i]={pattern:RegExp("(<__[^>]*>)(?:<!\\[CDATA\\[(?:[^\\]]|\\](?!\\]>))*\\]\\]>|(?!<!\\[CDATA\\[)[^])*?(?=</__>)".replace(/__/g,function(){return i}),"i"),lookbehind:!0,greedy:!0,inside:k},l.languages.insertBefore("markup","cdata",n)}}),Object.defineProperty(l.languages.markup.tag,"addAttribute",{value:function(i,h){l.languages.markup.tag.inside["special-attr"].push({pattern:RegExp(`(^|["'\\s])(?:`+i+`)\\s*=\\s*(?:"[^"]*"|'[^']*'|[^\\s'">=]+(?=[\\s>]))`,"i"),lookbehind:!0,inside:{"attr-name":/^[^\s=]+/,"attr-value":{pattern:/=[\s\S]+/,inside:{value:{pattern:/(^=\s*(["']|(?!["'])))\S[\s\S]*(?=\2$)/,lookbehind:!0,alias:[h,"language-"+h],inside:l.languages[h]},punctuation:[{pattern:/^=/,alias:"attr-equals"},/"|'/]}}}})}}),l.languages.html=l.languages.markup,l.languages.mathml=l.languages.markup,l.languages.svg=l.languages.markup,l.languages.xml=l.languages.extend("markup",{}),l.languages.ssml=l.languages.xml,l.languages.atom=l.languages.xml,l.languages.rss=l.languages.xml,l.languages.clike={comment:[{pattern:/(^|[^\\])\/\*[\s\S]*?(?:\*\/|$)/,lookbehind:!0,greedy:!0},{pattern:/(^|[^\\:])\/\/.*/,lookbehind:!0,greedy:!0}],string:{pattern:/(["'])(?:\\(?:\r\n|[\s\S])|(?!\1)[^\\\r\n])*\1/,greedy:!0},"class-name":{pattern:/(\b(?:class|extends|implements|instanceof|interface|new|trait)\s+|\bcatch\s+\()[\w.\\]+/i,lookbehind:!0,inside:{punctuation:/[.\\]/}},keyword:/\b(?:break|catch|continue|do|else|finally|for|function|if|in|instanceof|new|null|return|throw|try|while)\b/,boolean:/\b(?:false|true)\b/,function:/\b\w+(?=\()/,number:/\b0x[\da-f]+\b|(?:\b\d+(?:\.\d*)?|\B\.\d+)(?:e[+-]?\d+)?/i,operator:/[<>]=?|[!=]=?=?|--?|\+\+?|&&?|\|\|?|[?*/~^%]/,punctuation:/[{}[\];(),.:]/},l.languages.javascript=l.languages.extend("clike",{"class-name":[l.languages.clike["class-name"],{pattern:/(^|[^$\w\xA0-\uFFFF])(?!\s)[_$A-Z\xA0-\uFFFF](?:(?!\s)[$\w\xA0-\uFFFF])*(?=\.(?:constructor|prototype))/,lookbehind:!0}],keyword:[{pattern:/((?:^|\})\s*)catch\b/,lookbehind:!0},{pattern:/(^|[^.]|\.\.\.\s*)\b(?:as|assert(?=\s*\{)|async(?=\s*(?:function\b|\(|[$\w\xA0-\uFFFF]|$))|await|break|case|class|const|continue|debugger|default|delete|do|else|enum|export|extends|finally(?=\s*(?:\{|$))|for|from(?=\s*(?:['"]|$))|function|(?:get|set)(?=\s*(?:[#\[$\w\xA0-\uFFFF]|$))|if|implements|import|in|instanceof|interface|let|new|null|of|package|private|protected|public|return|static|super|switch|this|throw|try|typeof|undefined|var|void|while|with|yield)\b/,lookbehind:!0}],function:/#?(?!\s)[_$a-zA-Z\xA0-\uFFFF](?:(?!\s)[$\w\xA0-\uFFFF])*(?=\s*(?:\.\s*(?:apply|bind|call)\s*)?\()/,number:{pattern:RegExp("(^|[^\\w$])(?:NaN|Infinity|0[bB][01]+(?:_[01]+)*n?|0[oO][0-7]+(?:_[0-7]+)*n?|0[xX][\\dA-Fa-f]+(?:_[\\dA-Fa-f]+)*n?|\\d+(?:_\\d+)*n|(?:\\d+(?:_\\d+)*(?:\\.(?:\\d+(?:_\\d+)*)?)?|\\.\\d+(?:_\\d+)*)(?:[Ee][+-]?\\d+(?:_\\d+)*)?)(?![\\w$])"),lookbehind:!0},operator:/--|\+\+|\*\*=?|=>|&&=?|\|\|=?|[!=]==|<<=?|>>>?=?|[-+*/%&|^!=<>]=?|\.{3}|\?\?=?|\?\.?|[~:]/}),l.languages.javascript["class-name"][0].pattern=/(\b(?:class|extends|implements|instanceof|interface|new)\s+)[\w.\\]+/,l.languages.insertBefore("javascript","keyword",{regex:{pattern:RegExp(`((?:^|[^$\\w\\xA0-\\uFFFF."'\\])\\s]|\\b(?:return|yield))\\s*)/(?:(?:\\[(?:[^\\]\\\\\r
+]|\\\\.)*\\]|\\\\.|[^/\\\\\\[\r
+])+/[dgimyus]{0,7}|(?:\\[(?:[^[\\]\\\\\r
+]|\\\\.|\\[(?:[^[\\]\\\\\r
+]|\\\\.|\\[(?:[^[\\]\\\\\r
+]|\\\\.)*\\])*\\])*\\]|\\\\.|[^/\\\\\\[\r
+])+/[dgimyus]{0,7}v[dgimyus]{0,7})(?=(?:\\s|/\\*(?:[^*]|\\*(?!/))*\\*/)*(?:$|[\r
+,.;:})\\]]|//))`),lookbehind:!0,greedy:!0,inside:{"regex-source":{pattern:/^(\/)[\s\S]+(?=\/[a-z]*$)/,lookbehind:!0,alias:"language-regex",inside:l.languages.regex},"regex-delimiter":/^\/|\/$/,"regex-flags":/^[a-z]+$/}},"function-variable":{pattern:/#?(?!\s)[_$a-zA-Z\xA0-\uFFFF](?:(?!\s)[$\w\xA0-\uFFFF])*(?=\s*[=:]\s*(?:async\s*)?(?:\bfunction\b|(?:\((?:[^()]|\([^()]*\))*\)|(?!\s)[_$a-zA-Z\xA0-\uFFFF](?:(?!\s)[$\w\xA0-\uFFFF])*)\s*=>))/,alias:"function"},parameter:[{pattern:/(function(?:\s+(?!\s)[_$a-zA-Z\xA0-\uFFFF](?:(?!\s)[$\w\xA0-\uFFFF])*)?\s*\(\s*)(?!\s)(?:[^()\s]|\s+(?![\s)])|\([^()]*\))+(?=\s*\))/,lookbehind:!0,inside:l.languages.javascript},{pattern:/(^|[^$\w\xA0-\uFFFF])(?!\s)[_$a-z\xA0-\uFFFF](?:(?!\s)[$\w\xA0-\uFFFF])*(?=\s*=>)/i,lookbehind:!0,inside:l.languages.javascript},{pattern:/(\(\s*)(?!\s)(?:[^()\s]|\s+(?![\s)])|\([^()]*\))+(?=\s*\)\s*=>)/,lookbehind:!0,inside:l.languages.javascript},{pattern:/((?:\b|\s|^)(?!(?:as|async|await|break|case|catch|class|const|continue|debugger|default|delete|do|else|enum|export|extends|finally|for|from|function|get|if|implements|import|in|instanceof|interface|let|new|null|of|package|private|protected|public|return|set|static|super|switch|this|throw|try|typeof|undefined|var|void|while|with|yield)(?![$\w\xA0-\uFFFF]))(?:(?!\s)[_$a-zA-Z\xA0-\uFFFF](?:(?!\s)[$\w\xA0-\uFFFF])*\s*)\(\s*|\]\s*\(\s*)(?!\s)(?:[^()\s]|\s+(?![\s)])|\([^()]*\))+(?=\s*\)\s*\{)/,lookbehind:!0,inside:l.languages.javascript}],constant:/\b[A-Z](?:[A-Z_]|\dx?)*\b/}),l.languages.insertBefore("javascript","string",{hashbang:{pattern:/^#!.*/,greedy:!0,alias:"comment"},"template-string":{pattern:/`(?:\\[\s\S]|\$\{(?:[^{}]|\{(?:[^{}]|\{[^}]*\})*\})+\}|(?!\$\{)[^\\`])*`/,greedy:!0,inside:{"template-punctuation":{pattern:/^`|`$/,alias:"string"},interpolation:{pattern:/((?:^|[^\\])(?:\\{2})*)\$\{(?:[^{}]|\{(?:[^{}]|\{[^}]*\})*\})+\}/,lookbehind:!0,inside:{"interpolation-punctuation":{pattern:/^\$\{|\}$/,alias:"punctuation"},rest:l.languages.javascript}},string:/[\s\S]+/}},"string-property":{pattern:/((?:^|[,{])[ \t]*)(["'])(?:\\(?:\r\n|[\s\S])|(?!\2)[^\\\r\n])*\2(?=\s*:)/m,lookbehind:!0,greedy:!0,alias:"property"}}),l.languages.insertBefore("javascript","operator",{"literal-property":{pattern:/((?:^|[,{])[ \t]*)(?!\s)[_$a-zA-Z\xA0-\uFFFF](?:(?!\s)[$\w\xA0-\uFFFF])*(?=\s*:)/m,lookbehind:!0,alias:"property"}}),l.languages.markup&&(l.languages.markup.tag.addInlined("script","javascript"),l.languages.markup.tag.addAttribute("on(?:abort|blur|change|click|composition(?:end|start|update)|dblclick|error|focus(?:in|out)?|key(?:down|up)|load|mouse(?:down|enter|leave|move|out|over|up)|reset|resize|scroll|select|slotchange|submit|unload|wheel)","javascript")),l.languages.js=l.languages.javascript,function(i){var h=i.util.clone(i.languages.javascript),m="(?:\\{<S>*\\.{3}(?:[^{}]|<BRACES>)*\\})";function k(g,y){return g=g.replace(/<S>/g,function(){return"(?:\\s|//.*(?!.)|/\\*(?:[^*]|\\*(?!/))\\*/)"}).replace(/<BRACES>/g,function(){return"(?:\\{(?:\\{(?:\\{[^{}]*\\}|[^{}])*\\}|[^{}])*\\})"}).replace(/<SPREAD>/g,function(){return m}),RegExp(g,y)}m=k(m).source,i.languages.jsx=i.languages.extend("markup",h),i.languages.jsx.tag.pattern=k(`</?(?:[\\w.:-]+(?:<S>+(?:[\\w.:$-]+(?:=(?:"(?:\\\\[^]|[^\\\\"])*"|'(?:\\\\[^]|[^\\\\'])*'|[^\\s{'"/>=]+|<BRACES>))?|<SPREAD>))*<S>*/?)?>`),i.languages.jsx.tag.inside.tag.pattern=/^<\/?[^\s>\/]*/,i.languages.jsx.tag.inside["attr-value"].pattern=/=(?!\{)(?:"(?:\\[\s\S]|[^\\"])*"|'(?:\\[\s\S]|[^\\'])*'|[^\s'">]+)/,i.languages.jsx.tag.inside.tag.inside["class-name"]=/^[A-Z]\w*(?:\.[A-Z]\w*)*$/,i.languages.jsx.tag.inside.comment=h.comment,i.languages.insertBefore("inside","attr-name",{spread:{pattern:k("<SPREAD>"),inside:i.languages.jsx}},i.languages.jsx.tag),i.languages.insertBefore("inside","special-attr",{script:{pattern:k("=<BRACES>"),alias:"language-javascript",inside:{"script-punctuation":{pattern:/^=(?=\{)/,alias:"punctuation"},rest:i.languages.jsx}}},i.languages.jsx.tag);var n=function(g){return g?typeof g=="string"?g:typeof g.content=="string"?g.content:g.content.map(n).join(""):""},F=function(g){for(var y=[],v=0;v<g.length;v++){var f=g[v],z=!1;if(typeof f!="string"&&(f.type==="tag"&&f.content[0]&&f.content[0].type==="tag"?f.content[0].content[0].content==="</"?y.length>0&&y[y.length-1].tagName===n(f.content[0].content[1])&&y.pop():f.content[f.content.length-1].content==="/>"||y.push({tagName:n(f.content[0].content[1]),openedBraces:0}):y.length>0&&f.type==="punctuation"&&f.content==="{"?y[y.length-1].openedBraces++:y.length>0&&y[y.length-1].openedBraces>0&&f.type==="punctuation"&&f.content==="}"?y[y.length-1].openedBraces--:z=!0),(z||typeof f=="string")&&y.length>0&&y[y.length-1].openedBraces===0){var j=n(f);v<g.length-1&&(typeof g[v+1]=="string"||g[v+1].type==="plain-text")&&(j+=n(g[v+1]),g.splice(v+1,1)),v>0&&(typeof g[v-1]=="string"||g[v-1].type==="plain-text")&&(j=n(g[v-1])+j,g.splice(v-1,1),v--),g[v]=new i.Token("plain-text",j,null,j)}f.content&&typeof f.content!="string"&&F(f.content)}};i.hooks.add("after-tokenize",function(g){g.language!=="jsx"&&g.language!=="tsx"||F(g.tokens)})}(l),function(i){i.languages.typescript=i.languages.extend("javascript",{"class-name":{pattern:/(\b(?:class|extends|implements|instanceof|interface|new|type)\s+)(?!keyof\b)(?!\s)[_$a-zA-Z\xA0-\uFFFF](?:(?!\s)[$\w\xA0-\uFFFF])*(?:\s*<(?:[^<>]|<(?:[^<>]|<[^<>]*>)*>)*>)?/,lookbehind:!0,greedy:!0,inside:null},builtin:/\b(?:Array|Function|Promise|any|boolean|console|never|number|string|symbol|unknown)\b/}),i.languages.typescript.keyword.push(/\b(?:abstract|declare|is|keyof|readonly|require)\b/,/\b(?:asserts|infer|interface|module|namespace|type)\b(?=\s*(?:[{_$a-zA-Z\xA0-\uFFFF]|$))/,/\btype\b(?=\s*(?:[\{*]|$))/),delete i.languages.typescript.parameter,delete i.languages.typescript["literal-property"];var h=i.languages.extend("typescript",{});delete h["class-name"],i.languages.typescript["class-name"].inside=h,i.languages.insertBefore("typescript","function",{decorator:{pattern:/@[$\w\xA0-\uFFFF]+/,inside:{at:{pattern:/^@/,alias:"operator"},function:/^[\s\S]+/}},"generic-function":{pattern:/#?(?!\s)[_$a-zA-Z\xA0-\uFFFF](?:(?!\s)[$\w\xA0-\uFFFF])*\s*<(?:[^<>]|<(?:[^<>]|<[^<>]*>)*>)*>(?=\s*\()/,greedy:!0,inside:{function:/^#?(?!\s)[_$a-zA-Z\xA0-\uFFFF](?:(?!\s)[$\w\xA0-\uFFFF])*/,generic:{pattern:/<[\s\S]+/,alias:"class-name",inside:h}}}}),i.languages.ts=i.languages.typescript}(l),function(i){var h=i.util.clone(i.languages.typescript);i.languages.tsx=i.languages.extend("jsx",h),delete i.languages.tsx.parameter,delete i.languages.tsx["literal-property"];var m=i.languages.tsx.tag;m.pattern=RegExp("(^|[^\\w$]|(?=</))(?:"+m.pattern.source+")",m.pattern.flags),m.lookbehind=!0}(l),l}()});var se=G((we,re)=>{"use strict";var W=ne(),ve={js:"javascript",mjs:"javascript",cjs:"javascript",jsx:"jsx",ts:"typescript",mts:"typescript",cts:"typescript",tsx:"tsx"},ae={comment:"comment",hashbang:"comment",string:"string","template-string":"string",regex:"string","attr-value":"string",keyword:"keyword",boolean:"literal",number:"literal",constant:"literal",builtin:"type","class-name":"type",function:"function","function-variable":"function",tag:"type","attr-name":"property",property:"property","literal-property":"property",operator:"operator","template-punctuation":"string","interpolation-punctuation":"operator"},q=d=>d.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");function xe(d,c){let x=/:(\d+)(?::\d+)?$/.exec(d);return x&&Number(x[1])===c?d.slice(0,x.index):d}function Fe(d,c,x=`
+`){let E=/\.([cm]?[jt]s|[jt]sx)(?::\d+(?::\d+)?)?$/i.exec((d||"").split(/[?#]/,1)[0]);if(!E||!c.length||c.reduce((n,F)=>n+F.length+x.length,0)>16384)return c.map(q);let w=c.join(x),C=ve[E[1].toLowerCase()],l=c.map(()=>""),i=0,h=0,m=0;function k(n,F){if(Array.isArray(n))for(let g of n)k(g,F);else if(typeof n!="string"){let g=Object.hasOwn(ae,n.type)?ae[n.type]:F;k(n.content,n.type==="interpolation"?void 0:g)}else{let g=m+n.length;for(;i<c.length&&h<g;){let y=h+c[i].length,v=Math.max(m,h),f=Math.min(g,y);if(v<f){let z=q(n.slice(v-m,f-m));l[i]+=F?`<span class="syn-${F}">${z}</span>`:z}if(y>g)break;i++,h=y+x.length}m=g}}try{let n={code:w,language:C,grammar:W.languages[C]};return n.tokens=W.tokenize(w,n.grammar),W.hooks.run("after-tokenize",n),k(n.tokens,void 0),l}catch{return c.map(q)}}re.exports={highlightParts:Fe,escapeText:q,sourceFileLabel:xe}});var ke={};he(ke,{highlightParts:()=>M.highlightParts,sourceFileLabel:()=>M.sourceFileLabel,syntaxStyles:()=>ie});module.exports=me(ke);var M=ye(se());var ie=`.syn-keyword {
+  color: var(--syn-keyword, #7134a0);
+}
+.syn-string {
+  color: var(--syn-string, #146636);
+}
+.syn-comment {
+  color: var(--syn-comment, #536778);
+  font-style: italic;
+}
+.syn-literal {
+  color: var(--syn-literal, #964211);
+}
+.syn-function {
+  color: var(--syn-function, #12579a);
+}
+.syn-type {
+  color: var(--syn-type, #006467);
+}
+.syn-property {
+  color: var(--syn-property, #87401f);
+}
+.syn-operator {
+  color: var(--syn-operator, #495970);
+}
+.pf-theme-provider--dark {
+  --syn-keyword: #ddb0ff;
+  --syn-string: #9addac;
+  --syn-comment: #afbed0;
+  --syn-literal: #ffc08d;
+  --syn-function: #9ecbff;
+  --syn-type: #85ddd4;
+  --syn-property: #ffc3a1;
+  --syn-operator: #c6d0de;
+}
+`;0&&(0);
+
 
 /***/ }
 

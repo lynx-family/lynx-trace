@@ -6,10 +6,12 @@ import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { fileURLToPath } from 'url';
 
 import fetch from 'node-fetch';
 
 import TraceProcessor, { TraceProcessorConfig, TraceProcessorException } from '../trace_processor';
+import { traceDownloadUrl } from './trace_url';
 
 interface BinaryConfig {
   url: string;
@@ -25,6 +27,11 @@ interface TraceProcessorShellConfig {
 const binaryCache: Map<string, string> = new Map();
 
 export class TraceQuery {
+  /** The bytes actually loaded by the processor and their optional online origin. */
+  sourceTrace?: { file: string; sourceUrl?: string };
+  get sourceTracePath(): string | undefined {
+    return this.sourceTrace?.file;
+  }
   private traceProcessor: TraceProcessor | undefined;
 
   private traceFileCache: Map<string, string> = new Map();
@@ -49,19 +56,9 @@ export class TraceQuery {
         loadTimeout: 30,
       });
 
-      // Check if trace_url is a local file path
-      let traceFile: string;
-      if (this.isLocalFilePath(tracePath)) {
-        if (!fs.existsSync(tracePath)) {
-          throw new Error(`Trace file does not exist: ${tracePath}`);
-        }
-        traceFile = tracePath;
-      } else {
-        // Download trace file and get local path
-        traceFile = await this.downloadTraceFile(tracePath);
-      }
-
-      this.traceProcessor = await TraceProcessor.create(traceFile, undefined, config);
+      const source = await this.resolveTraceSource(tracePath);
+      this.traceProcessor = await TraceProcessor.create(source.file, undefined, config);
+      this.sourceTrace = source;
     } catch (error) {
       console.error('Error initializing TraceProcessor:', error);
       throw error;
@@ -330,33 +327,13 @@ export class TraceQuery {
     }
   }
 
-  /**
-   * Extract the actual trace URL from a potentially encoded URL
-   */
-  private getTraceUrl(url: string): string {
-    try {
-      const parsed = new URL(url);
-
-      // Search from query parameters
-      const urlParam = parsed.searchParams.get('url');
-      if (urlParam) {
-        return decodeURIComponent(urlParam);
-      }
-
-      // Search from fragment
-      const queryUrlIndex = url.indexOf('?');
-      if (queryUrlIndex !== -1) {
-        const queryString = url.substring(queryUrlIndex + 1);
-        const params = new URLSearchParams(queryString);
-        const encodedUrl = params.get('url');
-        if (encodedUrl) {
-          return decodeURIComponent(encodedUrl);
-        }
-      }
-      return url;
-    } catch {
-      return url;
-    }
+  /** Materialize exactly the same input for analysis or report-only packaging. */
+  async resolveTraceSource(input: string): Promise<{ file: string; sourceUrl?: string }> {
+    const sourceUrl = traceDownloadUrl(input);
+    if (sourceUrl) return { file: await this.downloadTraceFile(sourceUrl), sourceUrl };
+    const file = path.resolve(/^file:\/\//i.test(input) ? fileURLToPath(input) : input);
+    if (!fs.statSync(file, { throwIfNoEntry: false })?.isFile()) throw new Error(`Trace file does not exist: ${input}`);
+    return { file };
   }
 
   /**
@@ -393,23 +370,6 @@ export class TraceQuery {
   }
 
   /**
-   * Check if a path is a local file path
-   */
-  private isLocalFilePath(path: string): boolean {
-    // Check if path is a valid local file path by checking for protocol
-    try {
-      // First decode the URL to handle encoded characters
-      const decodedPath = decodeURI(path);
-      // If it's a valid URL with protocol, it's not a local file
-      new URL(decodedPath);
-      return false;
-    } catch {
-      // If URL parsing fails, treat it as a local file path
-      return true;
-    }
-  }
-
-  /**
    * Download a trace file and return its local path
    */
   private async downloadTraceFile(url: string): Promise<string> {
@@ -418,13 +378,11 @@ export class TraceQuery {
       return this.traceFileCache.get(url)!;
     }
 
-    const traceUrl = this.getTraceUrl(url);
-
-    if (!this.urlToFilenameExist(traceUrl)) {
-      await this.downloadTrace(traceUrl);
+    if (!this.urlToFilenameExist(url)) {
+      await this.downloadTrace(url);
     }
 
-    const traceFilePath = this.traceTmpPath(traceUrl);
+    const traceFilePath = this.traceTmpPath(url);
 
     // Cache the trace file path
     this.traceFileCache.set(url, traceFilePath);

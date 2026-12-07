@@ -46,6 +46,10 @@
       background-color: var(--pf-color-track-summary-collapsed);
     }
 
+    &--muted-subtitle .pf-track__subtitle {
+      color: var(--pf-color-text-muted);
+    }
+
     &--expanded--summary {
       position: sticky;
       top: calc(var(--sticky-top) * 1px);

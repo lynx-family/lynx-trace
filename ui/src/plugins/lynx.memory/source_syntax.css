@@ -1,0 +1,35 @@
+.syn-keyword {
+  color: var(--syn-keyword, #7134a0);
+}
+.syn-string {
+  color: var(--syn-string, #146636);
+}
+.syn-comment {
+  color: var(--syn-comment, #536778);
+  font-style: italic;
+}
+.syn-literal {
+  color: var(--syn-literal, #964211);
+}
+.syn-function {
+  color: var(--syn-function, #12579a);
+}
+.syn-type {
+  color: var(--syn-type, #006467);
+}
+.syn-property {
+  color: var(--syn-property, #87401f);
+}
+.syn-operator {
+  color: var(--syn-operator, #495970);
+}
+.pf-theme-provider--dark {
+  --syn-keyword: #ddb0ff;
+  --syn-string: #9addac;
+  --syn-comment: #afbed0;
+  --syn-literal: #ffc08d;
+  --syn-function: #9ecbff;
+  --syn-type: #85ddd4;
+  --syn-property: #ffc3a1;
+  --syn-operator: #c6d0de;
+}

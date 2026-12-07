@@ -29,7 +29,16 @@ The tools in this Skill can be invoked via the following CLI commands without ad
 | `metrics` | Query Lynx rendering metrics |
 | `threads` | Query all threads from trace |
 | `long-tasks` | Query long tasks on a specific track |
+| `memory-paths` | Resolve optional `--workspace` and `--output` before preparation; allocate work space for this run |
+| `memory-step` | Time an external command, a delegated/interactive interval, or record a skipped step using the current analysis run |
 | `memory-analysis` | Analyze Lynx memory data and generate an interactive HTML report |
+| `lynx-source-version` | Resolve source selection and collect platform evidence from the supplied Trace |
+| `lynx-build-check` | Check capture evidence against the actual SDK target before executing a runtime build |
+| `lynx-core-map` | Optional flattened-map export for legacy consumers; use `frontend-prepare` to preserve map layers |
+| `page-metadata` | Inventory recorded page metadata and exact Gecko tuples; does not contact Gecko |
+| `frontend-prepare` | Validate frontend or public runtime JS/map artifacts |
+| `frontend-confirm` | Optional legacy approval record; not required for analysis |
+| `memory-report` | Import finalized residual findings and source locations |
 | `memory-snapshot` | Extract a JS heap snapshot embedded in a trace |
 | `sql` | Execute raw SQL query |
 
@@ -130,16 +139,16 @@ The tools in this Skill can be invoked via the following CLI commands without ad
   $ node <path_to_the_skill>/scripts/trace_query.bundle.cjs sql --query "SELECT * FROM slice LIMIT 10" --path "https://example.com/trace.pftrace"
   ```
 
-- **Analyze Lynx memory and generate an HTML report:**
+- **Analyze Lynx memory and stage the preliminary report in the allocated work directory:**
 
   ```bash
-  $ node <path_to_the_skill>/scripts/trace_query.bundle.cjs memory-analysis --path "/path/to/trace.pftrace" --output "/tmp/memory-report.html"
+  $ node <path_to_the_skill>/scripts/trace_query.bundle.cjs --source-preparation "$WORK/source-preparation.json" memory-analysis --path "/path/to/trace.pftrace" --output "$WORK/preliminary"
   ```
 
 - **Extract a JS heap snapshot:**
 
   ```bash
-  $ node <path_to_the_skill>/scripts/trace_query.bundle.cjs memory-snapshot --path "/path/to/trace.pftrace" --snapshot-id "demo(shared bts)#123456" --output "/tmp/demo.heapsnapshot"
+  $ node <path_to_the_skill>/scripts/trace_query.bundle.cjs --source-preparation "$WORK/source-preparation.json" memory-snapshot --path "/path/to/trace.pftrace" --snapshot-id "demo(shared bts)#123456" --output "$WORK/demo.heapsnapshot"
   ```
 
 - **Using local file path:**

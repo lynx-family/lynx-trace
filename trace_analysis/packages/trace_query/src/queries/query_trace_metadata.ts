@@ -4,11 +4,10 @@
 
 import { NS_TO_MS } from '../utils/constant';
 import { TraceQuery } from '../utils/trace_query';
+import { queryTracePlatform } from './query_trace_platform';
 
 export async function queryTraceMetadata(traceQuery: TraceQuery): Promise<Record<string, string>> {
   const infoSQL = ` SELECT
-  MAX(CASE WHEN name = 'system_name' THEN str_value END) AS system_name,
-  MAX(CASE WHEN name = 'system_machine' THEN str_value END) AS system_machine,
   MAX(CASE WHEN name = 'android_device_manufacturer' THEN str_value END) AS android_device_manufacturer,
   MAX(CASE WHEN name = 'android_ram_model' THEN str_value END) AS android_ram_model,
   MAX(CASE WHEN name = 'tracing_started_ns' THEN int_value END) AS tracing_started_ns,
@@ -23,19 +22,25 @@ export async function queryTraceMetadata(traceQuery: TraceQuery): Promise<Record
     if (!info) {
       return {};
     }
-    if (info['system_name'] === 'Linux') {
-      baseInfo['os'] = 'Android';
+    const capture = await queryTracePlatform(traceQuery);
+    const machine = capture.evidence.find((fact) => fact.key === 'system_machine')?.value;
+    const labels: Record<string, string> = {
+      android: 'Android',
+      ios: machine?.match(/^(iPhone|iPad|iPod)/)?.[0] ?? 'iOS',
+      macos: 'Mac',
+      harmony: 'HarmonyOS',
+      windows: 'Windows',
+      tvos: 'tvOS',
+    };
+    baseInfo['os'] = capture.platform
+      ? labels[capture.platform]!
+      : capture.status === 'conflict'
+        ? 'Conflicting'
+        : 'Unknown';
+    if (capture.platform === 'android') {
       baseInfo['device_manufacturer'] = info['android_device_manufacturer'];
       baseInfo['ram_model'] = info['android_ram_model'];
-    } else if (info['system_name'] === 'Darwin') {
-      const system_machine = info['system_machine'] as string;
-      baseInfo['os'] = system_machine.indexOf('iPhone') !== -1 ? 'iPhone' : 'Mac';
-      baseInfo['system_machine'] = system_machine;
-    } else if (info['system_name'] === 'HarmonyOS') {
-      baseInfo['os'] = info['system_name'];
-    } else {
-      baseInfo['os'] = 'Windows';
-    }
+    } else if (machine) baseInfo['system_machine'] = machine;
     baseInfo['tracing_started_ms'] = (info['tracing_started_ns'] / NS_TO_MS).toFixed(1);
     baseInfo['tracing_ended_ms'] = (info['tracing_disabled_ns'] / NS_TO_MS).toFixed(1);
   }
