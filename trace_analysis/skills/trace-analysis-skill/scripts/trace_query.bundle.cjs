@@ -5135,7 +5135,7 @@ const crypto_1 = __webpack_require__(6982);
 const fs = __importStar(__webpack_require__(9896));
 const path = __importStar(__webpack_require__(6928));
 const url_1 = __webpack_require__(7016);
-const source_map_js_1 = __webpack_require__(2427);
+const source_map_js_1 = __webpack_require__(1130);
 const acorn_1 = __webpack_require__(4359);
 const original_position_1 = __webpack_require__(6640);
 const gecko_map_pairing_1 = __webpack_require__(8634);
@@ -6448,7 +6448,7 @@ const crypto_1 = __webpack_require__(6982);
 const fs = __importStar(__webpack_require__(9896));
 const path = __importStar(__webpack_require__(6928));
 const url_1 = __webpack_require__(7016);
-const source_map_js_1 = __webpack_require__(2427);
+const source_map_js_1 = __webpack_require__(1130);
 const frontend_sources_1 = __webpack_require__(8078);
 const sha256 = (bytes) => (0, crypto_1.createHash)('sha256').update(bytes).digest('hex');
 function sourcePath(source, mapFile) {
@@ -10743,7 +10743,7 @@ const child_process_1 = __webpack_require__(5317);
 const crypto_1 = __webpack_require__(6982);
 const fs = __importStar(__webpack_require__(9896));
 const path = __importStar(__webpack_require__(6928));
-const source_map_js_1 = __webpack_require__(2427);
+const source_map_js_1 = __webpack_require__(1130);
 const parseLock = (__webpack_require__(2947).load);
 /** Dependency sources belong to their publisher, never to the consuming application. */
 exports.CORE_NPM_PACKAGES = [

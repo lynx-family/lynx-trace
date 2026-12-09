@@ -6302,7 +6302,7 @@ module.exports = globalThis.DOMException
 
 /***/ },
 
-/***/ 2033
+/***/ 7478
 (__unused_webpack_module, exports, __webpack_require__) {
 
 /* -*- Mode: js; js-indent-level: 2; -*- */
@@ -6312,9 +6312,9 @@ module.exports = globalThis.DOMException
  * http://opensource.org/licenses/BSD-3-Clause
  */
 
-var util = __webpack_require__(6069);
+var util = __webpack_require__(8780);
 var has = Object.prototype.hasOwnProperty;
-var hasNativeMap = typeof Map !== "undefined";
+var hasNativeMap = typeof Map !== 'undefined';
 
 /**
  * A data structure which is a combination of an array and a set. Adding a new
@@ -6345,7 +6345,9 @@ ArraySet.fromArray = function ArraySet_fromArray(aArray, aAllowDuplicates) {
  * @returns Number
  */
 ArraySet.prototype.size = function ArraySet_size() {
-  return hasNativeMap ? this._set.size : Object.getOwnPropertyNames(this._set).length;
+  return hasNativeMap
+    ? this._set.size
+    : Object.getOwnPropertyNames(this._set).length;
 };
 
 /**
@@ -6392,7 +6394,7 @@ ArraySet.prototype.indexOf = function ArraySet_indexOf(aStr) {
   if (hasNativeMap) {
     var idx = this._set.get(aStr);
     if (idx >= 0) {
-        return idx;
+      return idx;
     }
   } else {
     var sStr = util.toSetString(aStr);
@@ -6430,7 +6432,7 @@ exports.C = ArraySet;
 
 /***/ },
 
-/***/ 9006
+/***/ 7967
 (__unused_webpack_module, exports, __webpack_require__) {
 
 /* -*- Mode: js; js-indent-level: 2; -*- */
@@ -6470,7 +6472,7 @@ exports.C = ArraySet;
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
-var base64 = __webpack_require__(5666);
+var base64 = __webpack_require__(1587);
 
 // A single base 64 digit can contain 6 bits of data. For the base 64 variable
 // length quantities we use in the source map spec, the first bit is the sign,
@@ -6502,9 +6504,7 @@ var VLQ_CONTINUATION_BIT = VLQ_BASE;
  *   2 becomes 4 (100 binary), -2 becomes 5 (101 binary)
  */
 function toVLQSigned(aValue) {
-  return aValue < 0
-    ? ((-aValue) << 1) + 1
-    : (aValue << 1) + 0;
+  return aValue < 0 ? (-aValue << 1) + 1 : (aValue << 1) + 0;
 }
 
 /**
@@ -6516,16 +6516,14 @@ function toVLQSigned(aValue) {
 function fromVLQSigned(aValue) {
   var isNegative = (aValue & 1) === 1;
   var shifted = aValue >> 1;
-  return isNegative
-    ? -shifted
-    : shifted;
+  return isNegative ? -shifted : shifted;
 }
 
 /**
  * Returns the base 64 VLQ encoded value.
  */
 exports.encode = function base64VLQ_encode(aValue) {
-  var encoded = "";
+  var encoded = '';
   var digit;
 
   var vlq = toVLQSigned(aValue);
@@ -6556,12 +6554,12 @@ exports.decode = function base64VLQ_decode(aStr, aIndex, aOutParam) {
 
   do {
     if (aIndex >= strLen) {
-      throw new Error("Expected more digits in base 64 VLQ value.");
+      throw new Error('Expected more digits in base 64 VLQ value.');
     }
 
     digit = base64.decode(aStr.charCodeAt(aIndex++));
     if (digit === -1) {
-      throw new Error("Invalid base64 digit: " + aStr.charAt(aIndex - 1));
+      throw new Error('Invalid base64 digit: ' + aStr.charAt(aIndex - 1));
     }
 
     continuation = !!(digit & VLQ_CONTINUATION_BIT);
@@ -6577,7 +6575,7 @@ exports.decode = function base64VLQ_decode(aStr, aIndex, aOutParam) {
 
 /***/ },
 
-/***/ 5666
+/***/ 1587
 (__unused_webpack_module, exports) {
 
 /* -*- Mode: js; js-indent-level: 2; -*- */
@@ -6587,7 +6585,8 @@ exports.decode = function base64VLQ_decode(aStr, aIndex, aOutParam) {
  * http://opensource.org/licenses/BSD-3-Clause
  */
 
-var intToCharMap = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'.split('');
+var intToCharMap =
+  'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'.split('');
 
 /**
  * Encode an integer in the range of 0 to 63 to a single base 64 digit.
@@ -6596,7 +6595,7 @@ exports.encode = function (number) {
   if (0 <= number && number < intToCharMap.length) {
     return intToCharMap[number];
   }
-  throw new TypeError("Must be between 0 and 63: " + number);
+  throw new TypeError('Must be between 0 and 63: ' + number);
 };
 
 /**
@@ -6604,34 +6603,34 @@ exports.encode = function (number) {
  * failure.
  */
 exports.decode = function (charCode) {
-  var bigA = 65;     // 'A'
-  var bigZ = 90;     // 'Z'
+  var bigA = 65; // 'A'
+  var bigZ = 90; // 'Z'
 
-  var littleA = 97;  // 'a'
+  var littleA = 97; // 'a'
   var littleZ = 122; // 'z'
 
-  var zero = 48;     // '0'
-  var nine = 57;     // '9'
+  var zero = 48; // '0'
+  var nine = 57; // '9'
 
-  var plus = 43;     // '+'
-  var slash = 47;    // '/'
+  var plus = 43; // '+'
+  var slash = 47; // '/'
 
   var littleOffset = 26;
   var numberOffset = 52;
 
   // 0 - 25: ABCDEFGHIJKLMNOPQRSTUVWXYZ
   if (bigA <= charCode && charCode <= bigZ) {
-    return (charCode - bigA);
+    return charCode - bigA;
   }
 
   // 26 - 51: abcdefghijklmnopqrstuvwxyz
   if (littleA <= charCode && charCode <= littleZ) {
-    return (charCode - littleA + littleOffset);
+    return charCode - littleA + littleOffset;
   }
 
   // 52 - 61: 0123456789
   if (zero <= charCode && charCode <= nine) {
-    return (charCode - zero + numberOffset);
+    return charCode - zero + numberOffset;
   }
 
   // 62: +
@@ -6651,7 +6650,7 @@ exports.decode = function (charCode) {
 
 /***/ },
 
-/***/ 5289
+/***/ 4726
 (__unused_webpack_module, exports) {
 
 /* -*- Mode: js; js-indent-level: 2; -*- */
@@ -6692,8 +6691,7 @@ function recursiveSearch(aLow, aHigh, aNeedle, aHaystack, aCompare, aBias) {
   if (cmp === 0) {
     // Found the element we are looking for.
     return mid;
-  }
-  else if (cmp > 0) {
+  } else if (cmp > 0) {
     // Our needle is greater than aHaystack[mid].
     if (aHigh - mid > 1) {
       // The element is in the upper half.
@@ -6707,8 +6705,7 @@ function recursiveSearch(aLow, aHigh, aNeedle, aHaystack, aCompare, aBias) {
     } else {
       return mid;
     }
-  }
-  else {
+  } else {
     // Our needle is less than aHaystack[mid].
     if (mid - aLow > 1) {
       // The element is in the lower half.
@@ -6747,8 +6744,14 @@ exports.search = function search(aNeedle, aHaystack, aCompare, aBias) {
     return -1;
   }
 
-  var index = recursiveSearch(-1, aHaystack.length, aNeedle, aHaystack,
-                              aCompare, aBias || exports.GREATEST_LOWER_BOUND);
+  var index = recursiveSearch(
+    -1,
+    aHaystack.length,
+    aNeedle,
+    aHaystack,
+    aCompare,
+    aBias || exports.GREATEST_LOWER_BOUND
+  );
   if (index < 0) {
     return -1;
   }
@@ -6769,7 +6772,7 @@ exports.search = function search(aNeedle, aHaystack, aCompare, aBias) {
 
 /***/ },
 
-/***/ 2860
+/***/ 6845
 (__unused_webpack_module, exports, __webpack_require__) {
 
 /* -*- Mode: js; js-indent-level: 2; -*- */
@@ -6779,7 +6782,7 @@ exports.search = function search(aNeedle, aHaystack, aCompare, aBias) {
  * http://opensource.org/licenses/BSD-3-Clause
  */
 
-var util = __webpack_require__(6069);
+var util = __webpack_require__(8780);
 
 /**
  * Determine whether mappingB is after mappingA with respect to generated
@@ -6791,8 +6794,11 @@ function generatedPositionAfter(mappingA, mappingB) {
   var lineB = mappingB.generatedLine;
   var columnA = mappingA.generatedColumn;
   var columnB = mappingB.generatedColumn;
-  return lineB > lineA || lineB == lineA && columnB >= columnA ||
-         util.compareByGeneratedPositionsInflated(mappingA, mappingB) <= 0;
+  return (
+    lineB > lineA ||
+    (lineB == lineA && columnB >= columnA) ||
+    util.compareByGeneratedPositionsInflated(mappingA, mappingB) <= 0
+  );
 }
 
 /**
@@ -6804,7 +6810,7 @@ function MappingList() {
   this._array = [];
   this._sorted = true;
   // Serves as infimum
-  this._last = {generatedLine: -1, generatedColumn: 0};
+  this._last = { generatedLine: -1, generatedColumn: 0 };
 }
 
 /**
@@ -6813,10 +6819,12 @@ function MappingList() {
  *
  * NOTE: The order of the mappings is NOT guaranteed.
  */
-MappingList.prototype.unsortedForEach =
-  function MappingList_forEach(aCallback, aThisArg) {
-    this._array.forEach(aCallback, aThisArg);
-  };
+MappingList.prototype.unsortedForEach = function MappingList_forEach(
+  aCallback,
+  aThisArg
+) {
+  this._array.forEach(aCallback, aThisArg);
+};
 
 /**
  * Add the given source mapping.
@@ -6855,7 +6863,7 @@ exports.P = MappingList;
 
 /***/ },
 
-/***/ 6367
+/***/ 5742
 (__unused_webpack_module, exports) {
 
 /* -*- Mode: js; js-indent-level: 2; -*- */
@@ -6912,7 +6920,7 @@ function swap(ary, x, y) {
  *        The upper bound on the range.
  */
 function randomIntInRange(low, high) {
-  return Math.round(low + (Math.random() * (high - low)));
+  return Math.round(low + Math.random() * (high - low));
 }
 
 /**
@@ -7073,7 +7081,7 @@ exports.g = function (ary, comparator, start = 0) {
 
 /***/ },
 
-/***/ 3952
+/***/ 7555
 (__unused_webpack_module, exports, __webpack_require__) {
 
 var __webpack_unused_export__;
@@ -7084,11 +7092,11 @@ var __webpack_unused_export__;
  * http://opensource.org/licenses/BSD-3-Clause
  */
 
-var util = __webpack_require__(6069);
-var binarySearch = __webpack_require__(5289);
-var ArraySet = (__webpack_require__(2033)/* .ArraySet */ .C);
-var base64VLQ = __webpack_require__(9006);
-var quickSort = (__webpack_require__(6367)/* .quickSort */ .g);
+var util = __webpack_require__(8780);
+var binarySearch = __webpack_require__(4726);
+var ArraySet = (__webpack_require__(7478)/* .ArraySet */ .C);
+var base64VLQ = __webpack_require__(7967);
+var quickSort = (__webpack_require__(5742)/* .quickSort */ .g);
 
 // Upper bound for a section's `offset.line` in an indexed source map. A flat
 // map spends one ';' per generated line, so a tiny indexed map with a huge
@@ -7109,9 +7117,9 @@ function SourceMapConsumer(aSourceMap, aSourceMapURL) {
     : new BasicSourceMapConsumer(sourceMap, aSourceMapURL);
 }
 
-SourceMapConsumer.fromSourceMap = function(aSourceMap, aSourceMapURL) {
+SourceMapConsumer.fromSourceMap = function (aSourceMap, aSourceMapURL) {
   return BasicSourceMapConsumer.fromSourceMap(aSourceMap, aSourceMapURL);
-}
+};
 
 /**
  * The version of the source mapping spec that we are consuming.
@@ -7158,7 +7166,7 @@ Object.defineProperty(SourceMapConsumer.prototype, '_generatedMappings', {
     }
 
     return this.__generatedMappings;
-  }
+  },
 });
 
 SourceMapConsumer.prototype.__originalMappings = null;
@@ -7171,13 +7179,13 @@ Object.defineProperty(SourceMapConsumer.prototype, '_originalMappings', {
     }
 
     return this.__originalMappings;
-  }
+  },
 });
 
 SourceMapConsumer.prototype._charIsMappingSeparator =
   function SourceMapConsumer_charIsMappingSeparator(aStr, index) {
     var c = aStr.charAt(index);
-    return c === ";" || c === ",";
+    return c === ';' || c === ',';
   };
 
 /**
@@ -7187,7 +7195,7 @@ SourceMapConsumer.prototype._charIsMappingSeparator =
  */
 SourceMapConsumer.prototype._parseMappings =
   function SourceMapConsumer_parseMappings(aStr, aSourceRoot) {
-    throw new Error("Subclasses must implement _parseMappings");
+    throw new Error('Subclasses must implement _parseMappings');
   };
 
 SourceMapConsumer.GENERATED_ORDER = 1;
@@ -7219,14 +7227,14 @@ SourceMapConsumer.prototype.eachMapping =
 
     var mappings;
     switch (order) {
-    case SourceMapConsumer.GENERATED_ORDER:
-      mappings = this._generatedMappings;
-      break;
-    case SourceMapConsumer.ORIGINAL_ORDER:
-      mappings = this._originalMappings;
-      break;
-    default:
-      throw new Error("Unknown order of iteration.");
+      case SourceMapConsumer.GENERATED_ORDER:
+        mappings = this._generatedMappings;
+        break;
+      case SourceMapConsumer.ORIGINAL_ORDER:
+        mappings = this._originalMappings;
+        break;
+      default:
+        throw new Error('Unknown order of iteration.');
     }
 
     var sourceRoot = this.sourceRoot;
@@ -7238,7 +7246,7 @@ SourceMapConsumer.prototype.eachMapping =
     for (var i = 0, n = mappings.length; i < n; i++) {
       var mapping = mappings[i];
       var source = mapping.source === null ? null : sources.at(mapping.source);
-      if(source !== null) {
+      if (source !== null) {
         source = util.computeSourceURL(sourceRoot, source, sourceMapURL);
       }
       boundCallback({
@@ -7247,7 +7255,7 @@ SourceMapConsumer.prototype.eachMapping =
         generatedColumn: mapping.generatedColumn,
         originalLine: mapping.originalLine,
         originalColumn: mapping.originalColumn,
-        name: mapping.name === null ? null : names.at(mapping.name)
+        name: mapping.name === null ? null : names.at(mapping.name),
       });
     }
   };
@@ -7285,7 +7293,7 @@ SourceMapConsumer.prototype.allGeneratedPositionsFor =
     var needle = {
       source: util.getArg(aArgs, 'source'),
       originalLine: line,
-      originalColumn: util.getArg(aArgs, 'column', 0)
+      originalColumn: util.getArg(aArgs, 'column', 0),
     };
 
     needle.source = this._findSourceIndex(needle.source);
@@ -7295,12 +7303,14 @@ SourceMapConsumer.prototype.allGeneratedPositionsFor =
 
     var mappings = [];
 
-    var index = this._findMapping(needle,
-                                  this._originalMappings,
-                                  "originalLine",
-                                  "originalColumn",
-                                  util.compareByOriginalPositions,
-                                  binarySearch.LEAST_UPPER_BOUND);
+    var index = this._findMapping(
+      needle,
+      this._originalMappings,
+      'originalLine',
+      'originalColumn',
+      util.compareByOriginalPositions,
+      binarySearch.LEAST_UPPER_BOUND
+    );
     if (index >= 0) {
       var mapping = this._originalMappings[index];
 
@@ -7308,14 +7318,20 @@ SourceMapConsumer.prototype.allGeneratedPositionsFor =
         var originalLine = mapping.originalLine;
 
         // Iterate until either we run out of mappings, or we run into
-        // a mapping for a different line than the one we found. Since
-        // mappings are sorted, this is guaranteed to find all mappings for
-        // the line we found.
-        while (mapping && mapping.originalLine === originalLine) {
+        // a mapping for a different source or line than the one we found.
+        // Since mappings are sorted, this is guaranteed to find all mappings
+        // for the line we found. The source check also stops the search from
+        // continuing into the next source's mappings when this source has
+        // none at or after the requested line.
+        while (
+          mapping &&
+          mapping.source === needle.source &&
+          mapping.originalLine === originalLine
+        ) {
           mappings.push({
             line: util.getArg(mapping, 'generatedLine', null),
             column: util.getArg(mapping, 'generatedColumn', null),
-            lastColumn: util.getArg(mapping, 'lastGeneratedColumn', null)
+            lastColumn: util.getArg(mapping, 'lastGeneratedColumn', null),
           });
 
           mapping = this._originalMappings[++index];
@@ -7324,16 +7340,19 @@ SourceMapConsumer.prototype.allGeneratedPositionsFor =
         var originalColumn = mapping.originalColumn;
 
         // Iterate until either we run out of mappings, or we run into
-        // a mapping for a different line than the one we were searching for.
-        // Since mappings are sorted, this is guaranteed to find all mappings for
-        // the line we are searching for.
-        while (mapping &&
-               mapping.originalLine === line &&
-               mapping.originalColumn == originalColumn) {
+        // a mapping for a different source or line than the one we were
+        // searching for. Since mappings are sorted, this is guaranteed to find
+        // all mappings for the line we are searching for.
+        while (
+          mapping &&
+          mapping.source === needle.source &&
+          mapping.originalLine === line &&
+          mapping.originalColumn == originalColumn
+        ) {
           mappings.push({
             line: util.getArg(mapping, 'generatedLine', null),
             column: util.getArg(mapping, 'generatedColumn', null),
-            lastColumn: util.getArg(mapping, 'lastGeneratedColumn', null)
+            lastColumn: util.getArg(mapping, 'lastGeneratedColumn', null),
           });
 
           mapping = this._originalMappings[++index];
@@ -7417,7 +7436,9 @@ function BasicSourceMapConsumer(aSourceMap, aSourceMapURL) {
     // be particularly problematic when the source root is a prefix of the
     // source (valid, but why??). See github issue #199 and bugzil.la/1188982.
     .map(function (source) {
-      return sourceRoot && util.isAbsolute(sourceRoot) && util.isAbsolute(source)
+      return sourceRoot &&
+        util.isAbsolute(sourceRoot) &&
+        util.isAbsolute(source)
         ? util.relative(sourceRoot, source)
         : source;
     });
@@ -7447,7 +7468,7 @@ BasicSourceMapConsumer.prototype.consumer = SourceMapConsumer;
  * Utility function to find the index of a source.  Returns -1 if not
  * found.
  */
-BasicSourceMapConsumer.prototype._findSourceIndex = function(aSource) {
+BasicSourceMapConsumer.prototype._findSourceIndex = function (aSource) {
   var relativeSource = aSource;
   if (this.sourceRoot != null) {
     relativeSource = util.relative(this.sourceRoot, relativeSource);
@@ -7478,55 +7499,65 @@ BasicSourceMapConsumer.prototype._findSourceIndex = function(aSource) {
  *        The URL at which the source map can be found (optional)
  * @returns BasicSourceMapConsumer
  */
-BasicSourceMapConsumer.fromSourceMap =
-  function SourceMapConsumer_fromSourceMap(aSourceMap, aSourceMapURL) {
-    var smc = Object.create(BasicSourceMapConsumer.prototype);
+BasicSourceMapConsumer.fromSourceMap = function SourceMapConsumer_fromSourceMap(
+  aSourceMap,
+  aSourceMapURL
+) {
+  var smc = Object.create(BasicSourceMapConsumer.prototype);
 
-    var names = smc._names = ArraySet.fromArray(aSourceMap._names.toArray(), true);
-    var sources = smc._sources = ArraySet.fromArray(aSourceMap._sources.toArray(), true);
-    smc.sourceRoot = aSourceMap._sourceRoot;
-    smc.sourcesContent = aSourceMap._generateSourcesContent(smc._sources.toArray(),
-                                                            smc.sourceRoot);
-    smc.file = aSourceMap._file;
-    smc._sourceMapURL = aSourceMapURL;
-    smc._absoluteSources = smc._sources.toArray().map(function (s) {
-      return util.computeSourceURL(smc.sourceRoot, s, aSourceMapURL);
-    });
+  var names = (smc._names = ArraySet.fromArray(
+    aSourceMap._names.toArray(),
+    true
+  ));
+  var sources = (smc._sources = ArraySet.fromArray(
+    aSourceMap._sources.toArray(),
+    true
+  ));
+  smc.sourceRoot = aSourceMap._sourceRoot;
+  smc.sourcesContent = aSourceMap._generateSourcesContent(
+    smc._sources.toArray(),
+    smc.sourceRoot
+  );
+  smc.file = aSourceMap._file;
+  smc._sourceMapURL = aSourceMapURL;
+  smc._absoluteSources = smc._sources.toArray().map(function (s) {
+    return util.computeSourceURL(smc.sourceRoot, s, aSourceMapURL);
+  });
 
-    // Because we are modifying the entries (by converting string sources and
-    // names to indices into the sources and names ArraySets), we have to make
-    // a copy of the entry or else bad things happen. Shared mutable state
-    // strikes again! See github issue #191.
+  // Because we are modifying the entries (by converting string sources and
+  // names to indices into the sources and names ArraySets), we have to make
+  // a copy of the entry or else bad things happen. Shared mutable state
+  // strikes again! See github issue #191.
 
-    var generatedMappings = aSourceMap._mappings.toArray().slice();
-    var destGeneratedMappings = smc.__generatedMappings = [];
-    var destOriginalMappings = smc.__originalMappings = [];
+  var generatedMappings = aSourceMap._mappings.toArray().slice();
+  var destGeneratedMappings = (smc.__generatedMappings = []);
+  var destOriginalMappings = (smc.__originalMappings = []);
 
-    for (var i = 0, length = generatedMappings.length; i < length; i++) {
-      var srcMapping = generatedMappings[i];
-      var destMapping = new Mapping;
-      destMapping.generatedLine = srcMapping.generatedLine;
-      destMapping.generatedColumn = srcMapping.generatedColumn;
+  for (var i = 0, length = generatedMappings.length; i < length; i++) {
+    var srcMapping = generatedMappings[i];
+    var destMapping = new Mapping();
+    destMapping.generatedLine = srcMapping.generatedLine;
+    destMapping.generatedColumn = srcMapping.generatedColumn;
 
-      if (srcMapping.source) {
-        destMapping.source = sources.indexOf(srcMapping.source);
-        destMapping.originalLine = srcMapping.originalLine;
-        destMapping.originalColumn = srcMapping.originalColumn;
+    if (srcMapping.source) {
+      destMapping.source = sources.indexOf(srcMapping.source);
+      destMapping.originalLine = srcMapping.originalLine;
+      destMapping.originalColumn = srcMapping.originalColumn;
 
-        if (srcMapping.name) {
-          destMapping.name = names.indexOf(srcMapping.name);
-        }
-
-        destOriginalMappings.push(destMapping);
+      if (srcMapping.name) {
+        destMapping.name = names.indexOf(srcMapping.name);
       }
 
-      destGeneratedMappings.push(destMapping);
+      destOriginalMappings.push(destMapping);
     }
 
-    quickSort(smc.__originalMappings, util.compareByOriginalPositions);
+    destGeneratedMappings.push(destMapping);
+  }
 
-    return smc;
-  };
+  quickSort(smc.__originalMappings, util.compareByOriginalPositions);
+
+  return smc;
+};
 
 /**
  * The version of the source mapping spec that we are consuming.
@@ -7539,7 +7570,7 @@ BasicSourceMapConsumer.prototype._version = 3;
 Object.defineProperty(BasicSourceMapConsumer.prototype, 'sources', {
   get: function () {
     return this._absoluteSources.slice();
-  }
+  },
 });
 
 /**
@@ -7614,11 +7645,9 @@ BasicSourceMapConsumer.prototype._parseMappings =
 
         sortGenerated(generatedMappings, subarrayStart);
         subarrayStart = generatedMappings.length;
-      }
-      else if (aStr.charAt(index) === ',') {
+      } else if (aStr.charAt(index) === ',') {
         index++;
-      }
-      else {
+      } else {
         mapping = new Mapping();
         mapping.generatedLine = generatedLine;
 
@@ -7688,12 +7717,26 @@ BasicSourceMapConsumer.prototype._parseMappings =
     sortGenerated(generatedMappings, subarrayStart);
     this.__generatedMappings = generatedMappings;
 
+    // Sources without mappings have a null bucket. Leave those out, or the
+    // nulls end up in __originalMappings.
+    var sourceBuckets = [];
     for (var i = 0; i < originalMappings.length; i++) {
       if (originalMappings[i] != null) {
         quickSort(originalMappings[i], util.compareByOriginalPositionsNoSource);
+        sourceBuckets.push(originalMappings[i]);
       }
     }
-    this.__originalMappings = [].concat(...originalMappings);
+
+    // Spreading every bucket into a single concat call overflows the stack
+    // once a few hundred thousand sources have mappings, so concat at most
+    // 4096 buckets at a time. Most maps have fewer, and need a single call.
+    var sortedOriginalMappings = [];
+    for (var b = 0; b < sourceBuckets.length; b += 4096) {
+      sortedOriginalMappings = sortedOriginalMappings.concat(
+        ...sourceBuckets.slice(b, b + 4096)
+      );
+    }
+    this.__originalMappings = sortedOriginalMappings;
   };
 
 /**
@@ -7701,20 +7744,28 @@ BasicSourceMapConsumer.prototype._parseMappings =
  * we are searching for in the given "haystack" of mappings.
  */
 BasicSourceMapConsumer.prototype._findMapping =
-  function SourceMapConsumer_findMapping(aNeedle, aMappings, aLineName,
-                                         aColumnName, aComparator, aBias) {
+  function SourceMapConsumer_findMapping(
+    aNeedle,
+    aMappings,
+    aLineName,
+    aColumnName,
+    aComparator,
+    aBias
+  ) {
     // To return the position we are searching for, we must first find the
     // mapping for the given position and then return the opposite position it
     // points to. Because the mappings are sorted, we can use binary search to
     // find the best mapping.
 
     if (aNeedle[aLineName] <= 0) {
-      throw new TypeError('Line must be greater than or equal to 1, got '
-                          + aNeedle[aLineName]);
+      throw new TypeError(
+        'Line must be greater than or equal to 1, got ' + aNeedle[aLineName]
+      );
     }
     if (aNeedle[aColumnName] < 0) {
-      throw new TypeError('Column must be greater than or equal to 0, got '
-                          + aNeedle[aColumnName]);
+      throw new TypeError(
+        'Column must be greater than or equal to 0, got ' + aNeedle[aColumnName]
+      );
     }
 
     return binarySearch.search(aNeedle, aMappings, aComparator, aBias);
@@ -7775,14 +7826,14 @@ BasicSourceMapConsumer.prototype.originalPositionFor =
   function SourceMapConsumer_originalPositionFor(aArgs) {
     var needle = {
       generatedLine: util.getArg(aArgs, 'line'),
-      generatedColumn: util.getArg(aArgs, 'column')
+      generatedColumn: util.getArg(aArgs, 'column'),
     };
 
     var index = this._findMapping(
       needle,
       this._generatedMappings,
-      "generatedLine",
-      "generatedColumn",
+      'generatedLine',
+      'generatedColumn',
       util.compareByGeneratedPositionsDeflated,
       util.getArg(aArgs, 'bias', SourceMapConsumer.GREATEST_LOWER_BOUND)
     );
@@ -7794,7 +7845,11 @@ BasicSourceMapConsumer.prototype.originalPositionFor =
         var source = util.getArg(mapping, 'source', null);
         if (source !== null) {
           source = this._sources.at(source);
-          source = util.computeSourceURL(this.sourceRoot, source, this._sourceMapURL);
+          source = util.computeSourceURL(
+            this.sourceRoot,
+            source,
+            this._sourceMapURL
+          );
         }
         var name = util.getArg(mapping, 'name', null);
         if (name !== null) {
@@ -7804,7 +7859,7 @@ BasicSourceMapConsumer.prototype.originalPositionFor =
           source: source,
           line: util.getArg(mapping, 'originalLine', null),
           column: util.getArg(mapping, 'originalColumn', null),
-          name: name
+          name: name,
         };
       }
     }
@@ -7813,7 +7868,7 @@ BasicSourceMapConsumer.prototype.originalPositionFor =
       source: null,
       line: null,
       column: null,
-      name: null
+      name: null,
     };
   };
 
@@ -7826,8 +7881,12 @@ BasicSourceMapConsumer.prototype.hasContentsOfAllSources =
     if (!this.sourcesContent) {
       return false;
     }
-    return this.sourcesContent.length >= this._sources.size() &&
-      !this.sourcesContent.some(function (sc) { return sc == null; });
+    return (
+      this.sourcesContent.length >= this._sources.size() &&
+      !this.sourcesContent.some(function (sc) {
+        return sc == null;
+      })
+    );
   };
 
 /**
@@ -7852,21 +7911,21 @@ BasicSourceMapConsumer.prototype.sourceContentFor =
     }
 
     var url;
-    if (this.sourceRoot != null
-        && (url = util.urlParse(this.sourceRoot))) {
+    if (this.sourceRoot != null && (url = util.urlParse(this.sourceRoot))) {
       // XXX: file:// URIs and absolute paths lead to unexpected behavior for
       // many users. We can help them out when they expect file:// URIs to
       // behave like it would if they were running a local HTTP server. See
       // https://bugzilla.mozilla.org/show_bug.cgi?id=885597.
-      var fileUriAbsPath = relativeSource.replace(/^file:\/\//, "");
-      if (url.scheme == "file"
-          && this._sources.has(fileUriAbsPath)) {
-        return this.sourcesContent[this._sources.indexOf(fileUriAbsPath)]
+      var fileUriAbsPath = relativeSource.replace(/^file:\/\//, '');
+      if (url.scheme == 'file' && this._sources.has(fileUriAbsPath)) {
+        return this.sourcesContent[this._sources.indexOf(fileUriAbsPath)];
       }
 
-      if ((!url.path || url.path == "/")
-          && this._sources.has("/" + relativeSource)) {
-        return this.sourcesContent[this._sources.indexOf("/" + relativeSource)];
+      if (
+        (!url.path || url.path == '/') &&
+        this._sources.has('/' + relativeSource)
+      ) {
+        return this.sourcesContent[this._sources.indexOf('/' + relativeSource)];
       }
     }
 
@@ -7876,8 +7935,7 @@ BasicSourceMapConsumer.prototype.sourceContentFor =
     // return null, so we provide a flag to exit gracefully.
     if (nullOnMissing) {
       return null;
-    }
-    else {
+    } else {
       throw new Error('"' + relativeSource + '" is not in the SourceMap.');
     }
   };
@@ -7913,21 +7971,21 @@ BasicSourceMapConsumer.prototype.generatedPositionFor =
       return {
         line: null,
         column: null,
-        lastColumn: null
+        lastColumn: null,
       };
     }
 
     var needle = {
       source: source,
       originalLine: util.getArg(aArgs, 'line'),
-      originalColumn: util.getArg(aArgs, 'column')
+      originalColumn: util.getArg(aArgs, 'column'),
     };
 
     var index = this._findMapping(
       needle,
       this._originalMappings,
-      "originalLine",
-      "originalColumn",
+      'originalLine',
+      'originalColumn',
       util.compareByOriginalPositions,
       util.getArg(aArgs, 'bias', SourceMapConsumer.GREATEST_LOWER_BOUND)
     );
@@ -7939,7 +7997,7 @@ BasicSourceMapConsumer.prototype.generatedPositionFor =
         return {
           line: util.getArg(mapping, 'generatedLine', null),
           column: util.getArg(mapping, 'generatedColumn', null),
-          lastColumn: util.getArg(mapping, 'lastGeneratedColumn', null)
+          lastColumn: util.getArg(mapping, 'lastGeneratedColumn', null),
         };
       }
     }
@@ -7947,7 +8005,7 @@ BasicSourceMapConsumer.prototype.generatedPositionFor =
     return {
       line: null,
       column: null,
-      lastColumn: null
+      lastColumn: null,
     };
   };
 
@@ -8020,7 +8078,7 @@ function IndexedSourceMapConsumer(aSourceMap, aSourceMapURL) {
 
   var lastOffset = {
     line: -1,
-    column: 0
+    column: 0,
   };
   var maxOffsetLine = 0;
   this._sections = sections.map(function (s) {
@@ -8034,14 +8092,20 @@ function IndexedSourceMapConsumer(aSourceMap, aSourceMapURL) {
     var offsetColumn = util.getArg(offset, 'column');
 
     if (!isValidOffset(offsetLine) || !isValidOffset(offsetColumn)) {
-      throw new Error('Section offset line and column must be non-negative integers.');
+      throw new Error(
+        'Section offset line and column must be non-negative integers.'
+      );
     }
     if (offsetLine > MAX_SECTION_OFFSET_LINE) {
-      throw new Error('Section offset line must not exceed ' + MAX_SECTION_OFFSET_LINE + '.');
+      throw new Error(
+        'Section offset line must not exceed ' + MAX_SECTION_OFFSET_LINE + '.'
+      );
     }
 
-    if (offsetLine < lastOffset.line ||
-        (offsetLine === lastOffset.line && offsetColumn < lastOffset.column)) {
+    if (
+      offsetLine < lastOffset.line ||
+      (offsetLine === lastOffset.line && offsetColumn < lastOffset.column)
+    ) {
       throw new Error('Section offsets must be ordered and non-overlapping.');
     }
     lastOffset = offset;
@@ -8052,8 +8116,11 @@ function IndexedSourceMapConsumer(aSourceMap, aSourceMapURL) {
     // bound to the total.
     var totalOffsetLine = offsetLine + (consumer._maxOffsetLine || 0);
     if (totalOffsetLine > MAX_SECTION_OFFSET_LINE) {
-      throw new Error('Section offset line must not exceed ' + MAX_SECTION_OFFSET_LINE +
-                      ', including offsets of nested sections.');
+      throw new Error(
+        'Section offset line must not exceed ' +
+          MAX_SECTION_OFFSET_LINE +
+          ', including offsets of nested sections.'
+      );
     }
     if (totalOffsetLine > maxOffsetLine) {
       maxOffsetLine = totalOffsetLine;
@@ -8064,10 +8131,10 @@ function IndexedSourceMapConsumer(aSourceMap, aSourceMapURL) {
         // The offset fields are 0-based, but we use 1-based indices when
         // encoding/decoding from VLQ.
         generatedLine: offsetLine + 1,
-        generatedColumn: offsetColumn + 1
+        generatedColumn: offsetColumn + 1,
       },
-      consumer: consumer
-    }
+      consumer: consumer,
+    };
   });
 
   // The largest offset.line of any section, including nested sections.
@@ -8080,10 +8147,12 @@ function IndexedSourceMapConsumer(aSourceMap, aSourceMapURL) {
  * strings, fractions, etc).
  */
 function isValidOffset(aValue) {
-  return typeof aValue === 'number' &&
+  return (
+    typeof aValue === 'number' &&
     aValue >= 0 &&
     aValue <= 9007199254740991 && // Number.MAX_SAFE_INTEGER
-    Math.floor(aValue) === aValue;
+    Math.floor(aValue) === aValue
+  );
 }
 
 IndexedSourceMapConsumer.prototype = Object.create(SourceMapConsumer.prototype);
@@ -8110,7 +8179,7 @@ Object.defineProperty(IndexedSourceMapConsumer.prototype, 'sources', {
       }
     }
     return sources;
-  }
+  },
 });
 
 /**
@@ -8136,21 +8205,27 @@ IndexedSourceMapConsumer.prototype.originalPositionFor =
   function IndexedSourceMapConsumer_originalPositionFor(aArgs) {
     var needle = {
       generatedLine: util.getArg(aArgs, 'line'),
-      generatedColumn: util.getArg(aArgs, 'column')
+      generatedColumn: util.getArg(aArgs, 'column'),
     };
 
     // Find the section containing the generated position we're trying to map
     // to an original position.
-    var sectionIndex = binarySearch.search(needle, this._sections,
-      function(needle, section) {
+    var sectionIndex = binarySearch.search(
+      needle,
+      this._sections,
+      function (needle, section) {
         var cmp = needle.generatedLine - section.generatedOffset.generatedLine;
         if (cmp) {
           return cmp;
         }
 
-        return (needle.generatedColumn -
-                section.generatedOffset.generatedColumn);
-      });
+        // The needle's column is 0-based, generatedOffset.generatedColumn is
+        // 1-based.
+        return (
+          needle.generatedColumn - (section.generatedOffset.generatedColumn - 1)
+        );
+      }
+    );
     var section = this._sections[sectionIndex];
 
     if (!section) {
@@ -8158,18 +8233,18 @@ IndexedSourceMapConsumer.prototype.originalPositionFor =
         source: null,
         line: null,
         column: null,
-        name: null
+        name: null,
       };
     }
 
     return section.consumer.originalPositionFor({
-      line: needle.generatedLine -
-        (section.generatedOffset.generatedLine - 1),
-      column: needle.generatedColumn -
+      line: needle.generatedLine - (section.generatedOffset.generatedLine - 1),
+      column:
+        needle.generatedColumn -
         (section.generatedOffset.generatedLine === needle.generatedLine
-         ? section.generatedOffset.generatedColumn - 1
-         : 0),
-      bias: aArgs.bias
+          ? section.generatedOffset.generatedColumn - 1
+          : 0),
+      bias: aArgs.bias,
     });
   };
 
@@ -8201,59 +8276,61 @@ IndexedSourceMapConsumer.prototype.sourceContentFor =
     }
     if (nullOnMissing) {
       return null;
-    }
-    else {
+    } else {
       throw new Error('"' + aSource + '" is not in the SourceMap.');
     }
   };
 
-/**
- * Returns the generated line and column information for the original source,
- * line, and column positions provided. The only argument is an object with
- * the following properties:
- *
- *   - source: The filename of the original source.
- *   - line: The line number in the original source.  The line number
- *     is 1-based.
- *   - column: The column number in the original source.  The column
- *     number is 0-based.
- *
- * and an object is returned with the following properties:
- *
- *   - line: The line number in the generated source, or null.  The
- *     line number is 1-based. 
- *   - column: The column number in the generated source, or null.
- *     The column number is 0-based.
- */
-IndexedSourceMapConsumer.prototype.generatedPositionFor =
-  function IndexedSourceMapConsumer_generatedPositionFor(aArgs) {
-    for (var i = 0; i < this._sections.length; i++) {
-      var section = this._sections[i];
+// SourceMapConsumer.prototype.allGeneratedPositionsFor and
+// BasicSourceMapConsumer.prototype.generatedPositionFor search
+// this._originalMappings, which holds the mappings of every section with
+// their generated positions already shifted by the section offset. They need
+// these two methods.
 
-      // Only consider this section if the requested source is in the list of
-      // sources of the consumer.
-      if (section.consumer._findSourceIndex(util.getArg(aArgs, 'source')) === -1) {
-        continue;
-      }
-      var generatedPosition = section.consumer.generatedPositionFor(aArgs);
-      if (generatedPosition) {
-        var ret = {
-          line: generatedPosition.line +
-            (section.generatedOffset.generatedLine - 1),
-          column: generatedPosition.column +
-            (section.generatedOffset.generatedLine === generatedPosition.line
-             ? section.generatedOffset.generatedColumn - 1
-             : 0)
-        };
-        return ret;
-      }
+/**
+ * Returns the index of a source in this._sources, which holds the URLs of
+ * the sources that have mappings, or -1. Accepts any name a section
+ * accepts: relative to the section's sourceRoot or a URL from `sources`.
+ */
+IndexedSourceMapConsumer.prototype._findSourceIndex = function (aSource) {
+  // this._sources is filled in by _parseMappings, which runs on first access
+  // to the mappings.
+  this._generatedMappings;
+
+  for (var i = 0; i < this._sections.length; i++) {
+    var consumer = this._sections[i].consumer;
+    var index = consumer._findSourceIndex(aSource);
+    if (index === -1) {
+      continue;
     }
 
-    return {
-      line: null,
-      column: null
-    };
-  };
+    // The same URL _parseMappings stores the source under.
+    var url = util.computeSourceURL(
+      consumer.sourceRoot,
+      consumer._sources.at(index),
+      this._sourceMapURL
+    );
+    if (this._sources.has(url)) {
+      return this._sources.indexOf(url);
+    }
+  }
+
+  return -1;
+};
+
+IndexedSourceMapConsumer.prototype._findMapping =
+  BasicSourceMapConsumer.prototype._findMapping;
+
+// Searching the mappings of all sections at once finds the closest mapping
+// across sections, the same as for the map without sections.
+IndexedSourceMapConsumer.prototype.generatedPositionFor =
+  BasicSourceMapConsumer.prototype.generatedPositionFor;
+
+// Computes the spans on this._generatedMappings, the offset-shifted mappings
+// of all sections, which the lookups above return. A mapping's span ends
+// where the next mapping starts, even if that one is in the next section.
+IndexedSourceMapConsumer.prototype.computeColumnSpans =
+  BasicSourceMapConsumer.prototype.computeColumnSpans;
 
 /**
  * Parse the mappings in a string in to a data structure which we can easily
@@ -8271,8 +8348,12 @@ IndexedSourceMapConsumer.prototype._parseMappings =
         var mapping = sectionMappings[j];
 
         var source = section.consumer._sources.at(mapping.source);
-        if(source !== null) {
-          source = util.computeSourceURL(section.consumer.sourceRoot, source, this._sourceMapURL);
+        if (source !== null) {
+          source = util.computeSourceURL(
+            section.consumer.sourceRoot,
+            source,
+            this._sourceMapURL
+          );
         }
         this._sources.add(source);
         source = this._sources.indexOf(source);
@@ -8287,18 +8368,20 @@ IndexedSourceMapConsumer.prototype._parseMappings =
         // The mappings coming from the consumer for the section have
         // generated positions relative to the start of the section, so we
         // need to offset them to be relative to the start of the concatenated
-        // generated file.
+        // generated file. The column offset only applies to the section's
+        // first line.
         var adjustedMapping = {
           source: source,
-          generatedLine: mapping.generatedLine +
-            (section.generatedOffset.generatedLine - 1),
-          generatedColumn: mapping.generatedColumn +
-            (section.generatedOffset.generatedLine === mapping.generatedLine
-            ? section.generatedOffset.generatedColumn - 1
-            : 0),
+          generatedLine:
+            mapping.generatedLine + (section.generatedOffset.generatedLine - 1),
+          generatedColumn:
+            mapping.generatedColumn +
+            (mapping.generatedLine === 1
+              ? section.generatedOffset.generatedColumn - 1
+              : 0),
           originalLine: mapping.originalLine,
           originalColumn: mapping.originalColumn,
-          name: name
+          name: name,
         };
 
         this.__generatedMappings.push(adjustedMapping);
@@ -8308,7 +8391,10 @@ IndexedSourceMapConsumer.prototype._parseMappings =
       }
     }
 
-    quickSort(this.__generatedMappings, util.compareByGeneratedPositionsDeflated);
+    quickSort(
+      this.__generatedMappings,
+      util.compareByGeneratedPositionsDeflated
+    );
     quickSort(this.__originalMappings, util.compareByOriginalPositions);
   };
 
@@ -8317,7 +8403,7 @@ __webpack_unused_export__ = IndexedSourceMapConsumer;
 
 /***/ },
 
-/***/ 799
+/***/ 6510
 (__unused_webpack_module, exports, __webpack_require__) {
 
 /* -*- Mode: js; js-indent-level: 2; -*- */
@@ -8327,10 +8413,10 @@ __webpack_unused_export__ = IndexedSourceMapConsumer;
  * http://opensource.org/licenses/BSD-3-Clause
  */
 
-var base64VLQ = __webpack_require__(9006);
-var util = __webpack_require__(6069);
-var ArraySet = (__webpack_require__(2033)/* .ArraySet */ .C);
-var MappingList = (__webpack_require__(2860)/* .MappingList */ .P);
+var base64VLQ = __webpack_require__(7967);
+var util = __webpack_require__(8780);
+var ArraySet = (__webpack_require__(7478)/* .ArraySet */ .C);
+var MappingList = (__webpack_require__(6845)/* .MappingList */ .P);
 
 /**
  * An instance of the SourceMapGenerator represents a source map which is
@@ -8347,7 +8433,11 @@ function SourceMapGenerator(aArgs) {
   this._file = util.getArg(aArgs, 'file', null);
   this._sourceRoot = util.getArg(aArgs, 'sourceRoot', null);
   this._skipValidation = util.getArg(aArgs, 'skipValidation', false);
-  this._ignoreInvalidMapping = util.getArg(aArgs, 'ignoreInvalidMapping', false);
+  this._ignoreInvalidMapping = util.getArg(
+    aArgs,
+    'ignoreInvalidMapping',
+    false
+  );
   this._sources = new ArraySet();
   this._names = new ArraySet();
   this._mappings = new MappingList();
@@ -8361,56 +8451,60 @@ SourceMapGenerator.prototype._version = 3;
  *
  * @param aSourceMapConsumer The SourceMap.
  */
-SourceMapGenerator.fromSourceMap =
-  function SourceMapGenerator_fromSourceMap(aSourceMapConsumer, generatorOps) {
-    var sourceRoot = aSourceMapConsumer.sourceRoot;
-    var generator = new SourceMapGenerator(Object.assign(generatorOps || {}, {
+SourceMapGenerator.fromSourceMap = function SourceMapGenerator_fromSourceMap(
+  aSourceMapConsumer,
+  generatorOps
+) {
+  var sourceRoot = aSourceMapConsumer.sourceRoot;
+  var generator = new SourceMapGenerator(
+    Object.assign(generatorOps || {}, {
       file: aSourceMapConsumer.file,
-      sourceRoot: sourceRoot
-    }));
-    aSourceMapConsumer.eachMapping(function (mapping) {
-      var newMapping = {
-        generated: {
-          line: mapping.generatedLine,
-          column: mapping.generatedColumn
-        }
+      sourceRoot: sourceRoot,
+    })
+  );
+  aSourceMapConsumer.eachMapping(function (mapping) {
+    var newMapping = {
+      generated: {
+        line: mapping.generatedLine,
+        column: mapping.generatedColumn,
+      },
+    };
+
+    if (mapping.source != null) {
+      newMapping.source = mapping.source;
+      if (sourceRoot != null) {
+        newMapping.source = util.relative(sourceRoot, newMapping.source);
+      }
+
+      newMapping.original = {
+        line: mapping.originalLine,
+        column: mapping.originalColumn,
       };
 
-      if (mapping.source != null) {
-        newMapping.source = mapping.source;
-        if (sourceRoot != null) {
-          newMapping.source = util.relative(sourceRoot, newMapping.source);
-        }
-
-        newMapping.original = {
-          line: mapping.originalLine,
-          column: mapping.originalColumn
-        };
-
-        if (mapping.name != null) {
-          newMapping.name = mapping.name;
-        }
+      if (mapping.name != null) {
+        newMapping.name = mapping.name;
       }
+    }
 
-      generator.addMapping(newMapping);
-    });
-    aSourceMapConsumer.sources.forEach(function (sourceFile) {
-      var sourceRelative = sourceFile;
-      if (sourceRoot !== null) {
-        sourceRelative = util.relative(sourceRoot, sourceFile);
-      }
+    generator.addMapping(newMapping);
+  });
+  aSourceMapConsumer.sources.forEach(function (sourceFile) {
+    var sourceRelative = sourceFile;
+    if (sourceRoot !== null) {
+      sourceRelative = util.relative(sourceRoot, sourceFile);
+    }
 
-      if (!generator._sources.has(sourceRelative)) {
-        generator._sources.add(sourceRelative);
-      }
+    if (!generator._sources.has(sourceRelative)) {
+      generator._sources.add(sourceRelative);
+    }
 
-      var content = aSourceMapConsumer.sourceContentFor(sourceFile);
-      if (content != null) {
-        generator.setSourceContent(sourceFile, content);
-      }
-    });
-    return generator;
-  };
+    var content = aSourceMapConsumer.sourceContentFor(sourceFile);
+    if (content != null) {
+      generator.setSourceContent(sourceFile, content);
+    }
+  });
+  return generator;
+};
 
 /**
  * Add a single mapping from original source line and column to the generated
@@ -8455,7 +8549,7 @@ SourceMapGenerator.prototype.addMapping =
       originalLine: original != null && original.line,
       originalColumn: original != null && original.column,
       source: source,
-      name: name
+      name: name,
     });
   };
 
@@ -8503,14 +8597,18 @@ SourceMapGenerator.prototype.setSourceContent =
  *        relative to the SourceMapGenerator.
  */
 SourceMapGenerator.prototype.applySourceMap =
-  function SourceMapGenerator_applySourceMap(aSourceMapConsumer, aSourceFile, aSourceMapPath) {
+  function SourceMapGenerator_applySourceMap(
+    aSourceMapConsumer,
+    aSourceFile,
+    aSourceMapPath
+  ) {
     var sourceFile = aSourceFile;
     // If aSourceFile is omitted, we will use the file property of the SourceMap
     if (aSourceFile == null) {
       if (aSourceMapConsumer.file == null) {
         throw new Error(
           'SourceMapGenerator.prototype.applySourceMap requires either an explicit source file, ' +
-          'or the source map\'s "file" property. Both were omitted.'
+            'or the source map\'s "file" property. Both were omitted.'
         );
       }
       sourceFile = aSourceMapConsumer.file;
@@ -8531,13 +8629,13 @@ SourceMapGenerator.prototype.applySourceMap =
         // Check if it can be mapped by the source map, then update the mapping.
         var original = aSourceMapConsumer.originalPositionFor({
           line: mapping.originalLine,
-          column: mapping.originalColumn
+          column: mapping.originalColumn,
         });
         if (original.source != null) {
           // Copy mapping
           mapping.source = original.source;
           if (aSourceMapPath != null) {
-            mapping.source = util.join(aSourceMapPath, mapping.source)
+            mapping.source = util.join(aSourceMapPath, mapping.source);
           }
           if (sourceRoot != null) {
             mapping.source = util.relative(sourceRoot, mapping.source);
@@ -8559,7 +8657,6 @@ SourceMapGenerator.prototype.applySourceMap =
       if (name != null && !newNames.has(name)) {
         newNames.add(name);
       }
-
     }, this);
     this._sources = newSources;
     this._names = newNames;
@@ -8591,16 +8688,25 @@ SourceMapGenerator.prototype.applySourceMap =
  * in to one of these categories.
  */
 SourceMapGenerator.prototype._validateMapping =
-  function SourceMapGenerator_validateMapping(aGenerated, aOriginal, aSource,
-                                              aName) {
+  function SourceMapGenerator_validateMapping(
+    aGenerated,
+    aOriginal,
+    aSource,
+    aName
+  ) {
     // When aOriginal is truthy but has empty values for .line and .column,
     // it is most likely a programmer error. In this case we throw a very
     // specific error message to try to guide them the right way.
     // For example: https://github.com/Polymer/polymer-bundler/pull/519
-    if (aOriginal && typeof aOriginal.line !== 'number' && typeof aOriginal.column !== 'number') {
-      var message = 'original.line and original.column are not numbers -- you probably meant to omit ' +
-      'the original mapping entirely and only map the generated position. If so, pass ' +
-      'null for the original mapping instead of an object with empty or null values.'
+    if (
+      aOriginal &&
+      typeof aOriginal.line !== 'number' &&
+      typeof aOriginal.column !== 'number'
+    ) {
+      var message =
+        'original.line and original.column are not numbers -- you probably meant to omit ' +
+        'the original mapping entirely and only map the generated position. If so, pass ' +
+        'null for the original mapping instead of an object with empty or null values.';
 
       if (this._ignoreInvalidMapping) {
         if (typeof console !== 'undefined' && console.warn) {
@@ -8612,27 +8718,42 @@ SourceMapGenerator.prototype._validateMapping =
       }
     }
 
-    if (aGenerated && 'line' in aGenerated && 'column' in aGenerated
-        && aGenerated.line > 0 && aGenerated.column >= 0
-        && !aOriginal && !aSource && !aName) {
+    if (
+      aGenerated &&
+      'line' in aGenerated &&
+      'column' in aGenerated &&
+      aGenerated.line > 0 &&
+      aGenerated.column >= 0 &&
+      !aOriginal &&
+      !aSource &&
+      !aName
+    ) {
       // Case 1.
       return;
-    }
-    else if (aGenerated && 'line' in aGenerated && 'column' in aGenerated
-             && aOriginal && 'line' in aOriginal && 'column' in aOriginal
-             && aGenerated.line > 0 && aGenerated.column >= 0
-             && aOriginal.line > 0 && aOriginal.column >= 0
-             && aSource) {
+    } else if (
+      aGenerated &&
+      'line' in aGenerated &&
+      'column' in aGenerated &&
+      aOriginal &&
+      'line' in aOriginal &&
+      'column' in aOriginal &&
+      aGenerated.line > 0 &&
+      aGenerated.column >= 0 &&
+      aOriginal.line > 0 &&
+      aOriginal.column >= 0 &&
+      aSource
+    ) {
       // Cases 2 and 3.
       return;
-    }
-    else {
-      var message = 'Invalid mapping: ' + JSON.stringify({
-        generated: aGenerated,
-        source: aSource,
-        original: aOriginal,
-        name: aName
-      });
+    } else {
+      var message =
+        'Invalid mapping: ' +
+        JSON.stringify({
+          generated: aGenerated,
+          source: aSource,
+          original: aOriginal,
+          name: aName,
+        });
 
       if (this._ignoreInvalidMapping) {
         if (typeof console !== 'undefined' && console.warn) {
@@ -8640,7 +8761,7 @@ SourceMapGenerator.prototype._validateMapping =
         }
         return false;
       } else {
-        throw new Error(message)
+        throw new Error(message);
       }
     }
   };
@@ -8666,7 +8787,7 @@ SourceMapGenerator.prototype._serializeMappings =
     var mappings = this._mappings.toArray();
     for (var i = 0, len = mappings.length; i < len; i++) {
       mapping = mappings[i];
-      next = ''
+      next = '';
 
       if (mapping.generatedLine !== previousGeneratedLine) {
         previousGeneratedColumn = 0;
@@ -8676,18 +8797,20 @@ SourceMapGenerator.prototype._serializeMappings =
         var lineDelta = mapping.generatedLine - previousGeneratedLine;
         next += lineDelta === 1 ? ';' : ';'.repeat(lineDelta);
         previousGeneratedLine = mapping.generatedLine;
-      }
-      else {
+      } else {
         if (i > 0) {
-          if (!util.compareByGeneratedPositionsInflated(mapping, mappings[i - 1])) {
+          if (
+            !util.compareByGeneratedPositionsInflated(mapping, mappings[i - 1])
+          ) {
             continue;
           }
           next += ',';
         }
       }
 
-      next += base64VLQ.encode(mapping.generatedColumn
-                                 - previousGeneratedColumn);
+      next += base64VLQ.encode(
+        mapping.generatedColumn - previousGeneratedColumn
+      );
       previousGeneratedColumn = mapping.generatedColumn;
 
       if (mapping.source != null) {
@@ -8696,12 +8819,14 @@ SourceMapGenerator.prototype._serializeMappings =
         previousSource = sourceIdx;
 
         // lines are stored 0-based in SourceMap spec version 3
-        next += base64VLQ.encode(mapping.originalLine - 1
-                                   - previousOriginalLine);
+        next += base64VLQ.encode(
+          mapping.originalLine - 1 - previousOriginalLine
+        );
         previousOriginalLine = mapping.originalLine - 1;
 
-        next += base64VLQ.encode(mapping.originalColumn
-                                   - previousOriginalColumn);
+        next += base64VLQ.encode(
+          mapping.originalColumn - previousOriginalColumn
+        );
         previousOriginalColumn = mapping.originalColumn;
 
         if (mapping.name != null) {
@@ -8736,41 +8861,42 @@ SourceMapGenerator.prototype._generateSourcesContent =
 /**
  * Externalize the source map.
  */
-SourceMapGenerator.prototype.toJSON =
-  function SourceMapGenerator_toJSON() {
-    var map = {
-      version: this._version,
-      sources: this._sources.toArray(),
-      names: this._names.toArray(),
-      mappings: this._serializeMappings()
-    };
-    if (this._file != null) {
-      map.file = this._file;
-    }
-    if (this._sourceRoot != null) {
-      map.sourceRoot = this._sourceRoot;
-    }
-    if (this._sourcesContents) {
-      map.sourcesContent = this._generateSourcesContent(map.sources, map.sourceRoot);
-    }
-
-    return map;
+SourceMapGenerator.prototype.toJSON = function SourceMapGenerator_toJSON() {
+  var map = {
+    version: this._version,
+    sources: this._sources.toArray(),
+    names: this._names.toArray(),
+    mappings: this._serializeMappings(),
   };
+  if (this._file != null) {
+    map.file = this._file;
+  }
+  if (this._sourceRoot != null) {
+    map.sourceRoot = this._sourceRoot;
+  }
+  if (this._sourcesContents) {
+    map.sourcesContent = this._generateSourcesContent(
+      map.sources,
+      map.sourceRoot
+    );
+  }
+
+  return map;
+};
 
 /**
  * Render the source map being generated to a string.
  */
-SourceMapGenerator.prototype.toString =
-  function SourceMapGenerator_toString() {
-    return JSON.stringify(this.toJSON());
-  };
+SourceMapGenerator.prototype.toString = function SourceMapGenerator_toString() {
+  return JSON.stringify(this.toJSON());
+};
 
 exports.SourceMapGenerator = SourceMapGenerator;
 
 
 /***/ },
 
-/***/ 1433
+/***/ 3962
 (__unused_webpack_module, exports, __webpack_require__) {
 
 /* -*- Mode: js; js-indent-level: 2; -*- */
@@ -8780,8 +8906,8 @@ exports.SourceMapGenerator = SourceMapGenerator;
  * http://opensource.org/licenses/BSD-3-Clause
  */
 
-var SourceMapGenerator = (__webpack_require__(799).SourceMapGenerator);
-var util = __webpack_require__(6069);
+var SourceMapGenerator = (__webpack_require__(6510).SourceMapGenerator);
+var util = __webpack_require__(8780);
 
 // Matches a Windows-style `\r\n` newline or a `\n` newline used by all other
 // operating systems these days (capturing the result).
@@ -8793,7 +8919,7 @@ var NEWLINE_CODE = 10;
 // Private symbol for identifying `SourceNode`s when multiple versions of
 // the source-map library are loaded. This MUST NOT CHANGE across
 // versions!
-var isSourceNode = "$$$isSourceNode$$$";
+var isSourceNode = '$$$isSourceNode$$$';
 
 /**
  * SourceNodes provide a way to abstract over interpolating/concatenating
@@ -8827,7 +8953,11 @@ function SourceNode(aLine, aColumn, aSource, aChunks, aName) {
  *        SourceMapConsumer should be relative to.
  */
 SourceNode.fromStringWithSourceMap =
-  function SourceNode_fromStringWithSourceMap(aGeneratedCode, aSourceMapConsumer, aRelativePath) {
+  function SourceNode_fromStringWithSourceMap(
+    aGeneratedCode,
+    aSourceMapConsumer,
+    aRelativePath
+  ) {
     // The SourceNode we want to fill with the generated code
     // and the SourceMap
     var node = new SourceNode();
@@ -8838,20 +8968,22 @@ SourceNode.fromStringWithSourceMap =
     // Processed fragments are accessed by calling `shiftNextLine`.
     var remainingLines = aGeneratedCode.split(REGEX_NEWLINE);
     var remainingLinesIndex = 0;
-    var shiftNextLine = function() {
+    var shiftNextLine = function () {
       var lineContents = getNextLine();
       // The last line of a file might not have a newline.
-      var newLine = getNextLine() || "";
+      var newLine = getNextLine() || '';
       return lineContents + newLine;
 
       function getNextLine() {
-        return remainingLinesIndex < remainingLines.length ?
-            remainingLines[remainingLinesIndex++] : undefined;
+        return remainingLinesIndex < remainingLines.length
+          ? remainingLines[remainingLinesIndex++]
+          : undefined;
       }
     };
 
     // We need to remember the position of "remainingLines"
-    var lastGeneratedLine = 1, lastGeneratedColumn = 0;
+    var lastGeneratedLine = 1,
+      lastGeneratedColumn = 0;
 
     // The generate SourceNodes we need a code range.
     // To extract it current and last mapping is used.
@@ -8873,10 +9005,13 @@ SourceNode.fromStringWithSourceMap =
           // Associate the code between "lastGeneratedColumn" and
           // "mapping.generatedColumn" with "lastMapping"
           var nextLine = remainingLines[remainingLinesIndex] || '';
-          var code = nextLine.substr(0, mapping.generatedColumn -
-                                        lastGeneratedColumn);
-          remainingLines[remainingLinesIndex] = nextLine.substr(mapping.generatedColumn -
-                                              lastGeneratedColumn);
+          var code = nextLine.substr(
+            0,
+            mapping.generatedColumn - lastGeneratedColumn
+          );
+          remainingLines[remainingLinesIndex] = nextLine.substr(
+            mapping.generatedColumn - lastGeneratedColumn
+          );
           lastGeneratedColumn = mapping.generatedColumn;
           addMappingWithCode(lastMapping, code);
           // No more remaining code, continue
@@ -8901,7 +9036,9 @@ SourceNode.fromStringWithSourceMap =
       if (lastGeneratedColumn < mapping.generatedColumn) {
         var nextLine = remainingLines[remainingLinesIndex] || '';
         node.add(nextLine.substr(0, mapping.generatedColumn));
-        remainingLines[remainingLinesIndex] = nextLine.substr(mapping.generatedColumn);
+        remainingLines[remainingLinesIndex] = nextLine.substr(
+          mapping.generatedColumn
+        );
         lastGeneratedColumn = mapping.generatedColumn;
       }
       lastMapping = mapping;
@@ -8913,7 +9050,7 @@ SourceNode.fromStringWithSourceMap =
         addMappingWithCode(lastMapping, shiftNextLine());
       }
       // and add the remaining lines without any mapping
-      node.add(remainingLines.splice(remainingLinesIndex).join(""));
+      node.add(remainingLines.splice(remainingLinesIndex).join(''));
     }
 
     // Copy sourcesContent into SourceNode
@@ -8936,11 +9073,15 @@ SourceNode.fromStringWithSourceMap =
         var source = aRelativePath
           ? util.join(aRelativePath, mapping.source)
           : mapping.source;
-        node.add(new SourceNode(mapping.originalLine,
-                                mapping.originalColumn,
-                                source,
-                                code,
-                                mapping.name));
+        node.add(
+          new SourceNode(
+            mapping.originalLine,
+            mapping.originalColumn,
+            source,
+            code,
+            mapping.name
+          )
+        );
       }
     }
   };
@@ -8956,15 +9097,14 @@ SourceNode.prototype.add = function SourceNode_add(aChunk) {
     aChunk.forEach(function (chunk) {
       this.add(chunk);
     }, this);
-  }
-  else if (aChunk[isSourceNode] || typeof aChunk === "string") {
+  } else if (aChunk[isSourceNode] || typeof aChunk === 'string') {
     if (aChunk) {
       this.children.push(aChunk);
     }
-  }
-  else {
+  } else {
     throw new TypeError(
-      "Expected a SourceNode, string, or an array of SourceNodes and strings. Got " + aChunk
+      'Expected a SourceNode, string, or an array of SourceNodes and strings. Got ' +
+        aChunk
     );
   }
   return this;
@@ -8978,16 +9118,15 @@ SourceNode.prototype.add = function SourceNode_add(aChunk) {
  */
 SourceNode.prototype.prepend = function SourceNode_prepend(aChunk) {
   if (Array.isArray(aChunk)) {
-    for (var i = aChunk.length-1; i >= 0; i--) {
+    for (var i = aChunk.length - 1; i >= 0; i--) {
       this.prepend(aChunk[i]);
     }
-  }
-  else if (aChunk[isSourceNode] || typeof aChunk === "string") {
+  } else if (aChunk[isSourceNode] || typeof aChunk === 'string') {
     this.children.unshift(aChunk);
-  }
-  else {
+  } else {
     throw new TypeError(
-      "Expected a SourceNode, string, or an array of SourceNodes and strings. Got " + aChunk
+      'Expected a SourceNode, string, or an array of SourceNodes and strings. Got ' +
+        aChunk
     );
   }
   return this;
@@ -9006,13 +9145,14 @@ SourceNode.prototype.walk = function SourceNode_walk(aFn) {
     chunk = this.children[i];
     if (chunk[isSourceNode]) {
       chunk.walk(aFn);
-    }
-    else {
+    } else {
       if (chunk !== '') {
-        aFn(chunk, { source: this.source,
-                     line: this.line,
-                     column: this.column,
-                     name: this.name });
+        aFn(chunk, {
+          source: this.source,
+          line: this.line,
+          column: this.column,
+          name: this.name,
+        });
       }
     }
   }
@@ -9030,7 +9170,7 @@ SourceNode.prototype.join = function SourceNode_join(aSep) {
   var len = this.children.length;
   if (len > 0) {
     newChildren = [];
-    for (i = 0; i < len-1; i++) {
+    for (i = 0; i < len - 1; i++) {
       newChildren.push(this.children[i]);
       newChildren.push(aSep);
     }
@@ -9047,15 +9187,20 @@ SourceNode.prototype.join = function SourceNode_join(aSep) {
  * @param aPattern The pattern to replace.
  * @param aReplacement The thing to replace the pattern with.
  */
-SourceNode.prototype.replaceRight = function SourceNode_replaceRight(aPattern, aReplacement) {
+SourceNode.prototype.replaceRight = function SourceNode_replaceRight(
+  aPattern,
+  aReplacement
+) {
   var lastChild = this.children[this.children.length - 1];
-  if (lastChild[isSourceNode]) {
+  // Without children, lastChild is undefined and the final branch applies.
+  if (lastChild && lastChild[isSourceNode]) {
     lastChild.replaceRight(aPattern, aReplacement);
-  }
-  else if (typeof lastChild === 'string') {
-    this.children[this.children.length - 1] = lastChild.replace(aPattern, aReplacement);
-  }
-  else {
+  } else if (typeof lastChild === 'string') {
+    this.children[this.children.length - 1] = lastChild.replace(
+      aPattern,
+      aReplacement
+    );
+  } else {
     this.children.push(''.replace(aPattern, aReplacement));
   }
   return this;
@@ -9068,10 +9213,12 @@ SourceNode.prototype.replaceRight = function SourceNode_replaceRight(aPattern, a
  * @param aSourceFile The filename of the source file
  * @param aSourceContent The content of the source file
  */
-SourceNode.prototype.setSourceContent =
-  function SourceNode_setSourceContent(aSourceFile, aSourceContent) {
-    this.sourceContents[util.toSetString(aSourceFile)] = aSourceContent;
-  };
+SourceNode.prototype.setSourceContent = function SourceNode_setSourceContent(
+  aSourceFile,
+  aSourceContent
+) {
+  this.sourceContents[util.toSetString(aSourceFile)] = aSourceContent;
+};
 
 /**
  * Walk over the tree of SourceNodes. The walking function is called for each
@@ -9098,7 +9245,7 @@ SourceNode.prototype.walkSourceContents =
  * and concatenates all the various snippets together to one string.
  */
 SourceNode.prototype.toString = function SourceNode_toString() {
-  var str = "";
+  var str = '';
   this.walk(function (chunk) {
     str += chunk;
   });
@@ -9109,95 +9256,100 @@ SourceNode.prototype.toString = function SourceNode_toString() {
  * Returns the string representation of this source node along with a source
  * map.
  */
-SourceNode.prototype.toStringWithSourceMap = function SourceNode_toStringWithSourceMap(aArgs) {
-  var generated = {
-    code: "",
-    line: 1,
-    column: 0
-  };
-  var map = new SourceMapGenerator(aArgs);
-  var sourceMappingActive = false;
-  var lastOriginalSource = null;
-  var lastOriginalLine = null;
-  var lastOriginalColumn = null;
-  var lastOriginalName = null;
-  this.walk(function (chunk, original) {
-    generated.code += chunk;
-    if (original.source !== null
-        && original.line !== null
-        && original.column !== null) {
-      if(lastOriginalSource !== original.source
-         || lastOriginalLine !== original.line
-         || lastOriginalColumn !== original.column
-         || lastOriginalName !== original.name) {
-        map.addMapping({
-          source: original.source,
-          original: {
-            line: original.line,
-            column: original.column
-          },
-          generated: {
-            line: generated.line,
-            column: generated.column
-          },
-          name: original.name
-        });
-      }
-      lastOriginalSource = original.source;
-      lastOriginalLine = original.line;
-      lastOriginalColumn = original.column;
-      lastOriginalName = original.name;
-      sourceMappingActive = true;
-    } else if (sourceMappingActive) {
-      map.addMapping({
-        generated: {
-          line: generated.line,
-          column: generated.column
-        }
-      });
-      lastOriginalSource = null;
-      sourceMappingActive = false;
-    }
-    for (var idx = 0, length = chunk.length; idx < length; idx++) {
-      if (chunk.charCodeAt(idx) === NEWLINE_CODE) {
-        generated.line++;
-        generated.column = 0;
-        // Mappings end at eol
-        if (idx + 1 === length) {
-          lastOriginalSource = null;
-          sourceMappingActive = false;
-        } else if (sourceMappingActive) {
+SourceNode.prototype.toStringWithSourceMap =
+  function SourceNode_toStringWithSourceMap(aArgs) {
+    var generated = {
+      code: '',
+      line: 1,
+      column: 0,
+    };
+    var map = new SourceMapGenerator(aArgs);
+    var sourceMappingActive = false;
+    var lastOriginalSource = null;
+    var lastOriginalLine = null;
+    var lastOriginalColumn = null;
+    var lastOriginalName = null;
+    this.walk(function (chunk, original) {
+      generated.code += chunk;
+      if (
+        original.source !== null &&
+        original.line !== null &&
+        original.column !== null
+      ) {
+        if (
+          lastOriginalSource !== original.source ||
+          lastOriginalLine !== original.line ||
+          lastOriginalColumn !== original.column ||
+          lastOriginalName !== original.name
+        ) {
           map.addMapping({
             source: original.source,
             original: {
               line: original.line,
-              column: original.column
+              column: original.column,
             },
             generated: {
               line: generated.line,
-              column: generated.column
+              column: generated.column,
             },
-            name: original.name
+            name: original.name,
           });
         }
-      } else {
-        generated.column++;
+        lastOriginalSource = original.source;
+        lastOriginalLine = original.line;
+        lastOriginalColumn = original.column;
+        lastOriginalName = original.name;
+        sourceMappingActive = true;
+      } else if (sourceMappingActive) {
+        map.addMapping({
+          generated: {
+            line: generated.line,
+            column: generated.column,
+          },
+        });
+        lastOriginalSource = null;
+        sourceMappingActive = false;
       }
-    }
-  });
-  this.walkSourceContents(function (sourceFile, sourceContent) {
-    map.setSourceContent(sourceFile, sourceContent);
-  });
+      for (var idx = 0, length = chunk.length; idx < length; idx++) {
+        if (chunk.charCodeAt(idx) === NEWLINE_CODE) {
+          generated.line++;
+          generated.column = 0;
+          // Mappings end at eol
+          if (idx + 1 === length) {
+            lastOriginalSource = null;
+            sourceMappingActive = false;
+          } else if (sourceMappingActive) {
+            map.addMapping({
+              source: original.source,
+              original: {
+                line: original.line,
+                column: original.column,
+              },
+              generated: {
+                line: generated.line,
+                column: generated.column,
+              },
+              name: original.name,
+            });
+          }
+        } else {
+          generated.column++;
+        }
+      }
+    });
+    this.walkSourceContents(function (sourceFile, sourceContent) {
+      map.setSourceContent(sourceFile, sourceContent);
+    });
 
-  return { code: generated.code, map: map };
-};
+    return { code: generated.code, map: map };
+  };
 
 exports.SourceNode = SourceNode;
 
 
 /***/ },
 
-/***/ 6069
+/***/ 8780
 (__unused_webpack_module, exports) {
 
 /* -*- Mode: js; js-indent-level: 2; -*- */
@@ -9228,7 +9380,8 @@ function getArg(aArgs, aName, aDefaultValue) {
 }
 exports.getArg = getArg;
 
-var urlRegexp = /^(?:([\w+\-.]+):)?\/\/(?:(\w+:\w+)@)?([\w.-]*)(?::(\d+))?(.*)$/;
+var urlRegexp =
+  /^(?:([\w+\-.]+):)?\/\/(?:(\w+:\w+)@)?([\w.-]*)(?::(\d+))?(.*)$/;
 var dataUrlRegexp = /^data:.+\,.+$/;
 
 function urlParse(aUrl) {
@@ -9241,7 +9394,7 @@ function urlParse(aUrl) {
     auth: match[2],
     host: match[3],
     port: match[4],
-    path: match[5]
+    path: match[5],
   };
 }
 exports.urlParse = urlParse;
@@ -9259,7 +9412,7 @@ function urlGenerate(aParsedUrl) {
     url += aParsedUrl.host;
   }
   if (aParsedUrl.port) {
-    url += ":" + aParsedUrl.port
+    url += ':' + aParsedUrl.port;
   }
   if (aParsedUrl.path) {
     url += aParsedUrl.path;
@@ -9280,7 +9433,7 @@ var MAX_CACHED_INPUTS = 32;
 function lruMemoize(f) {
   var cache = [];
 
-  return function(input) {
+  return function (input) {
     for (var i = 0; i < cache.length; i++) {
       if (cache[i].input === input) {
         var temp = cache[0];
@@ -9333,13 +9486,13 @@ var normalize = lruMemoize(function normalize(aPath) {
   var i = 0;
   while (true) {
     start = i;
-    i = path.indexOf("/", start);
+    i = path.indexOf('/', start);
     if (i === -1) {
       parts.push(path.slice(start));
       break;
     } else {
       parts.push(path.slice(start, i));
-      while (i < path.length && path[i] === "/") {
+      while (i < path.length && path[i] === '/') {
         i++;
       }
     }
@@ -9395,11 +9548,11 @@ exports.normalize = normalize;
  * - Joining for example 'http://' and 'www.example.com' is also supported.
  */
 function join(aRoot, aPath) {
-  if (aRoot === "") {
-    aRoot = ".";
+  if (aRoot === '') {
+    aRoot = '.';
   }
-  if (aPath === "") {
-    aPath = ".";
+  if (aPath === '') {
+    aPath = '.';
   }
   var aPathUrl = urlParse(aPath);
   var aRootUrl = urlParse(aRoot);
@@ -9425,9 +9578,10 @@ function join(aRoot, aPath) {
     return urlGenerate(aRootUrl);
   }
 
-  var joined = aPath.charAt(0) === '/'
-    ? aPath
-    : normalize(aRoot.replace(/\/+$/, '') + '/' + aPath);
+  var joined =
+    aPath.charAt(0) === '/'
+      ? aPath
+      : normalize(aRoot.replace(/\/+$/, '') + '/' + aPath);
 
   if (aRootUrl) {
     aRootUrl.path = joined;
@@ -9448,8 +9602,8 @@ exports.isAbsolute = function (aPath) {
  * @param aPath The path or URL to be made relative to aRoot.
  */
 function relative(aRoot, aPath) {
-  if (aRoot === "") {
-    aRoot = ".";
+  if (aRoot === '') {
+    aRoot = '.';
   }
 
   aRoot = aRoot.replace(/\/$/, '');
@@ -9460,7 +9614,7 @@ function relative(aRoot, aPath) {
   // a prefix that fits, or we run out of components to remove.
   var level = 0;
   while (aPath.indexOf(aRoot + '/') !== 0) {
-    var index = aRoot.lastIndexOf("/");
+    var index = aRoot.lastIndexOf('/');
     if (index < 0) {
       return aPath;
     }
@@ -9477,16 +9631,16 @@ function relative(aRoot, aPath) {
   }
 
   // Make sure we add a "../" for each component we removed from the root.
-  return Array(level + 1).join("../") + aPath.substr(aRoot.length + 1);
+  return Array(level + 1).join('../') + aPath.substr(aRoot.length + 1);
 }
 exports.relative = relative;
 
 var supportsNullProto = (function () {
   var obj = Object.create(null);
   return !('__proto__' in obj);
-}());
+})();
 
-function identity (s) {
+function identity(s) {
   return s;
 }
 
@@ -9528,15 +9682,17 @@ function isProtoString(s) {
     return false;
   }
 
-  if (s.charCodeAt(length - 1) !== 95  /* '_' */ ||
-      s.charCodeAt(length - 2) !== 95  /* '_' */ ||
-      s.charCodeAt(length - 3) !== 111 /* 'o' */ ||
-      s.charCodeAt(length - 4) !== 116 /* 't' */ ||
-      s.charCodeAt(length - 5) !== 111 /* 'o' */ ||
-      s.charCodeAt(length - 6) !== 114 /* 'r' */ ||
-      s.charCodeAt(length - 7) !== 112 /* 'p' */ ||
-      s.charCodeAt(length - 8) !== 95  /* '_' */ ||
-      s.charCodeAt(length - 9) !== 95  /* '_' */) {
+  if (
+    s.charCodeAt(length - 1) !== 95 /* '_' */ ||
+    s.charCodeAt(length - 2) !== 95 /* '_' */ ||
+    s.charCodeAt(length - 3) !== 111 /* 'o' */ ||
+    s.charCodeAt(length - 4) !== 116 /* 't' */ ||
+    s.charCodeAt(length - 5) !== 111 /* 'o' */ ||
+    s.charCodeAt(length - 6) !== 114 /* 'r' */ ||
+    s.charCodeAt(length - 7) !== 112 /* 'p' */ ||
+    s.charCodeAt(length - 8) !== 95 /* '_' */ ||
+    s.charCodeAt(length - 9) !== 95 /* '_' */
+  ) {
     return false;
   }
 
@@ -9587,8 +9743,12 @@ function compareByOriginalPositions(mappingA, mappingB, onlyCompareOriginal) {
 }
 exports.compareByOriginalPositions = compareByOriginalPositions;
 
-function compareByOriginalPositionsNoSource(mappingA, mappingB, onlyCompareOriginal) {
-  var cmp
+function compareByOriginalPositionsNoSource(
+  mappingA,
+  mappingB,
+  onlyCompareOriginal
+) {
+  var cmp;
 
   cmp = mappingA.originalLine - mappingB.originalLine;
   if (cmp !== 0) {
@@ -9623,7 +9783,11 @@ exports.compareByOriginalPositionsNoSource = compareByOriginalPositionsNoSource;
  * source/name/original line and column the same. Useful when searching for a
  * mapping with a stubbed out mapping.
  */
-function compareByGeneratedPositionsDeflated(mappingA, mappingB, onlyCompareGenerated) {
+function compareByGeneratedPositionsDeflated(
+  mappingA,
+  mappingB,
+  onlyCompareGenerated
+) {
   var cmp = mappingA.generatedLine - mappingB.generatedLine;
   if (cmp !== 0) {
     return cmp;
@@ -9651,9 +9815,14 @@ function compareByGeneratedPositionsDeflated(mappingA, mappingB, onlyCompareGene
 
   return strcmp(mappingA.name, mappingB.name);
 }
-exports.compareByGeneratedPositionsDeflated = compareByGeneratedPositionsDeflated;
+exports.compareByGeneratedPositionsDeflated =
+  compareByGeneratedPositionsDeflated;
 
-function compareByGeneratedPositionsDeflatedNoLine(mappingA, mappingB, onlyCompareGenerated) {
+function compareByGeneratedPositionsDeflatedNoLine(
+  mappingA,
+  mappingB,
+  onlyCompareGenerated
+) {
   var cmp = mappingA.generatedColumn - mappingB.generatedColumn;
   if (cmp !== 0 || onlyCompareGenerated) {
     return cmp;
@@ -9676,7 +9845,8 @@ function compareByGeneratedPositionsDeflatedNoLine(mappingA, mappingB, onlyCompa
 
   return strcmp(mappingA.name, mappingB.name);
 }
-exports.compareByGeneratedPositionsDeflatedNoLine = compareByGeneratedPositionsDeflatedNoLine;
+exports.compareByGeneratedPositionsDeflatedNoLine =
+  compareByGeneratedPositionsDeflatedNoLine;
 
 function strcmp(aStr1, aStr2) {
   if (aStr1 === aStr2) {
@@ -9730,7 +9900,8 @@ function compareByGeneratedPositionsInflated(mappingA, mappingB) {
 
   return strcmp(mappingA.name, mappingB.name);
 }
-exports.compareByGeneratedPositionsInflated = compareByGeneratedPositionsInflated;
+exports.compareByGeneratedPositionsInflated =
+  compareByGeneratedPositionsInflated;
 
 /**
  * Strip any JSON XSSI avoidance prefix from the string (as documented
@@ -9779,7 +9950,7 @@ function computeSourceURL(sourceRoot, sourceURL, sourceMapURL) {
   if (sourceMapURL) {
     var parsed = urlParse(sourceMapURL);
     if (!parsed) {
-      throw new Error("sourceMapURL could not be parsed");
+      throw new Error('sourceMapURL could not be parsed');
     }
     if (parsed.path) {
       // Strip the last path component, but keep the "/".
@@ -9798,7 +9969,7 @@ exports.computeSourceURL = computeSourceURL;
 
 /***/ },
 
-/***/ 2427
+/***/ 1130
 (__unused_webpack_module, exports, __webpack_require__) {
 
 /*
@@ -9806,9 +9977,9 @@ exports.computeSourceURL = computeSourceURL;
  * Licensed under the New BSD license. See LICENSE.txt or:
  * http://opensource.org/licenses/BSD-3-Clause
  */
-exports.SourceMapGenerator = __webpack_require__(799).SourceMapGenerator;
-exports.SourceMapConsumer = __webpack_require__(3952).SourceMapConsumer;
-exports.SourceNode = __webpack_require__(1433).SourceNode;
+exports.SourceMapGenerator = __webpack_require__(6510).SourceMapGenerator;
+exports.SourceMapConsumer = __webpack_require__(7555).SourceMapConsumer;
+exports.SourceNode = __webpack_require__(3962).SourceNode;
 
 
 /***/ },
