@@ -47,7 +47,7 @@
     "js-yaml": "4.1.1",
     "node-fetch": "^3.3.2",
     "protobufjs": "^8.7.2",
-    "source-map-js": "^1.2.3",
+    "source-map-js": "^1.2.4",
     "uuid": "^9.0.0"
   },
   "devDependencies": {

@@ -38,6 +38,9 @@ const viewerDocument = `<!doctype html>
 const bundle = async (entry) => {
   const result = await build({
     entryPoints: [path.join(source, entry)],
+    // Use trace-query's statically imported protobuf runtime in standalone reports.
+    // The UI's older copy tries to discover optional Node modules via eval.
+    alias: { 'protobufjs/minimal': createRequire(import.meta.url).resolve('protobufjs/minimal') },
     bundle: true,
     write: false,
     format: 'iife',
