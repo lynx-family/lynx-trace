@@ -47,6 +47,14 @@ jobs:
       - name: Install dependencies
         run: pnpm install
 
+      - name: Install offline report viewer dependencies
+        working-directory: .
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: 'true'
+        run: |
+          tools/install-build-deps --ui --no-toolchain --no-dev-tools --no-test-data \
+            --filter nodejs --filter third_party/pnpm/pnpm --filter typefaces
+
       - name: Setup Git user
         run: |
           git config user.name "github-actions[bot]"
