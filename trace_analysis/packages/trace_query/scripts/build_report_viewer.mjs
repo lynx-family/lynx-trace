@@ -7,8 +7,12 @@ import { fileURLToPath } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const ui = path.resolve(here, '../../../../ui');
-if (!fs.existsSync(path.join(ui, 'out/dist_version/assets/Roboto.woff2'))) {
-  throw new Error('Build the Perfetto UI first with ui/build; report assets use its fonts.');
+const typefaces = path.resolve(ui, '../buildtools/typefaces');
+const fonts = ['Roboto.woff2', 'RobotoMono-Regular.woff2', 'MaterialSymbolsOutlined.woff2'];
+for (const font of fonts) {
+  if (!fs.existsSync(path.join(typefaces, font))) {
+    throw new Error(`Missing report font ${font}; install UI dependencies with tools/install-build-deps --ui.`);
+  }
 }
 const require = createRequire(path.join(ui, 'package.json'));
 const { build } = require('esbuild');
@@ -67,8 +71,8 @@ const css = sass.compile(path.join(source, 'report_viewer.scss'), {
 }).css;
 // Keep fonts next to the stylesheet, including direct file:// use.
 fs.mkdirSync(path.join(out, 'assets'), { recursive: true });
-for (const font of ['Roboto.woff2', 'RobotoMono-Regular.woff2', 'MaterialSymbolsOutlined.woff2']) {
-  fs.copyFileSync(path.join(ui, 'out/dist_version/assets', font), path.join(out, 'assets', font));
+for (const font of fonts) {
+  fs.copyFileSync(path.join(typefaces, font), path.join(out, 'assets', font));
 }
 fs.writeFileSync(path.join(out, 'viewer.css'), css);
 fs.writeFileSync(path.join(out, 'snapshot-viewer.html'), viewerDocument);

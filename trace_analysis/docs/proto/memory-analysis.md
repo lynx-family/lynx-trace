@@ -1256,8 +1256,9 @@ HTTP/HTTPS 和双击本地 report.html 均直接读取嵌入快照，无需手�
 验收覆盖单个快照保存、目录导出、取消保存，以及不支持原生保存 API 时的普通下载。
 代码与字体随 assets/ 目录交付，可离线使用，报告不再包含 WASM Trace 解析器。
 
-源码构建先运行 `ui/build`，再构建 trace-query。`build:report-viewer` 从共享 UI 源码打包，
-使用 UI 构建对应的字体；`generate-skills` 将运行资源一并复制到 skill 的
+源码构建先用 `tools/install-build-deps --ui` 安装 UI 依赖，再构建 trace-query。
+`build:report-viewer` 打包共享 UI 源码，直接使用 `buildtools/typefaces/` 中的字体，无需运行
+`ui/build`。`generate-skills` 将运行资源一并复制到 skill 的
 `scripts/report-assets/`。使用已发布的 CLI/skill 不需要本机编译 UI。
 
 ## 11. 验收场景
