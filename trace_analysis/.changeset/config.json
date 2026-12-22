@@ -7,5 +7,9 @@
   "access": "public",
   "baseBranch": "main",
   "updateInternalDependencies": "patch",
-  "ignore": []
+  "ignore": [
+    "@lynx-js/trace-analysis-agent",
+    "@lynx-js/trace-analysis-scripts",
+    "@lynx-js/trace-query"
+  ]
 }

@@ -2,10 +2,14 @@
 
 A comprehensive solution for analyzing Lynx performance traces, including tools for querying trace data, generating AI-powered analysis, and evaluating trace analysis agents.
 
-> **Trace record is deprecated.** `packages/trace_record` and
-> `skills/trace-record-skill` are retained only for historical reference. They
-> are excluded from the pnpm workspace and must not receive updates. The
-> maintained replacement is the
+> **Only `@lynx-js/skill-lynx-trace-analysis` is maintained.** All other
+> packages under `trace_analysis/` (`packages/agent`, `packages/scripts`,
+> `packages/trace_query`, `packages/trace_record`, and
+> `skills/trace-record-skill`) are deprecated and receive no further updates or
+> releases. `packages/scripts` and `packages/trace_query` remain only as
+> internal build dependencies for the maintained skill. `packages/trace_record`
+> and `skills/trace-record-skill` are excluded from the pnpm workspace; trace
+> recording has moved to the
 > [`lynx-devtool` trace reference](https://github.com/lynx-community/skills/blob/release/skills/lynx-devtool/references/trace.md).
 
 ## Project Structure
@@ -25,7 +29,11 @@ trace_analysis/
 
 ## Packages
 
-### [@lynx-js/trace-query](./packages/trace_query/README.md)
+### [@lynx-js/skill-lynx-trace-analysis](./skills/trace-analysis-skill) (maintained)
+
+The only maintained package in this repository.
+
+### [@lynx-js/trace-query](./packages/trace_query/README.md) (deprecated)
 
 A library for querying trace data using Perfetto trace processor.
 
@@ -33,7 +41,7 @@ A library for querying trace data using Perfetto trace processor.
 - CLI interface for interactive querying
 - TypeScript support
 
-### [@lynx-js/trace-analysis-agent](./packages/agent/README.md)
+### [@lynx-js/trace-analysis-agent](./packages/agent/README.md) (deprecated)
 
 An AI-powered agent for analyzing trace data.
 
@@ -41,7 +49,7 @@ An AI-powered agent for analyzing trace data.
 - Multiple AI model support (OpenAI, Anthropic, Google)
 - Comprehensive trace query tools
 
-### [@trace-analysis/scripts](./packages/scripts/README.md)
+### [@trace-analysis/scripts](./packages/scripts/README.md) (deprecated)
 
 Utility scripts for the trace analysis project.
 

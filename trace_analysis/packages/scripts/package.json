@@ -2,6 +2,7 @@
   "name": "@lynx-js/trace-analysis-scripts",
   "version": "0.0.9",
   "private": true,
+  "deprecated": "This package is deprecated and no longer maintained. It remains only as an internal build script for @lynx-js/skill-lynx-trace-analysis.",
   "license": "Apache-2.0",
   "scripts": {
     "build": "tsc",
