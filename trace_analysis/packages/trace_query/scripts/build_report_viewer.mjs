@@ -7,11 +7,12 @@ import { fileURLToPath } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const ui = path.resolve(here, '../../../../ui');
-const typefaces = path.resolve(ui, '../buildtools/typefaces');
+const typefaces = path.resolve(here, '../assets/report-fonts');
 const fonts = ['Roboto.woff2', 'RobotoMono-Regular.woff2', 'MaterialSymbolsOutlined.woff2'];
 for (const font of fonts) {
-  if (!fs.existsSync(path.join(typefaces, font))) {
-    throw new Error(`Missing report font ${font}; install UI dependencies with tools/install-build-deps --ui.`);
+  const fontPath = path.join(typefaces, font);
+  if (!fs.existsSync(fontPath)) {
+    throw new Error(`Missing checked-in report font: ${fontPath}`);
   }
 }
 const require = createRequire(path.join(ui, 'package.json'));
