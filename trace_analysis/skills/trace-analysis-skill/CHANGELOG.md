@@ -1,5 +1,11 @@
 # @lynx-js/skill-lynx-trace-analysis
 
+## 0.0.14
+
+### Patch Changes
+
+- Release trace analysis skill
+
 ## 0.0.13
 
 ### Patch Changes
