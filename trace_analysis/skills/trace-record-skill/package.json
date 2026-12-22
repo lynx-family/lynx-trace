@@ -1,6 +1,8 @@
 {
   "name": "@lynx-js/skill-lynx-trace-record",
   "version": "0.0.6",
+  "private": true,
+  "deprecated": "This package is deprecated and no longer maintained. Use the lynx-devtool trace reference instead.",
   "type": "module",
   "files": [
     "SKILL.md",
@@ -24,8 +26,5 @@
   "devDependencies": {},
   "engines": {
     "node": ">=18"
-  },
-  "publishConfig": {
-    "access": "public"
   }
 }

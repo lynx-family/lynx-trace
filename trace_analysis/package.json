@@ -17,8 +17,8 @@
     "typecheck": "tsc --noEmit",
     "changeset": "changeset",
     "changeset:version": "changeset version",
-    "changeset:publish": "changeset publish",
-    "changeset:alpha": "changeset version --snapshot alpha && changeset publish --tag alpha"
+    "changeset:publish": "pnpm --filter @lynx-js/skill-lynx-trace-analysis publish --access public --no-git-checks",
+    "changeset:alpha": "changeset version --snapshot alpha && pnpm --filter @lynx-js/skill-lynx-trace-analysis publish --access public --no-git-checks --tag alpha"
   },
   "devDependencies": {
     "@changesets/cli": "^2.30.0",

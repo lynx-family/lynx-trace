@@ -76,7 +76,7 @@ jobs:
         run: |
           pnpm changeset:version
           git add -A
-          git commit -m "chore: release trace analysis packages"
+          git commit -m "chore: release trace analysis skill"
 
       - name: Push changes
         if: ${{ github.event.inputs.release_type == 'patch' }}
@@ -85,10 +85,11 @@ jobs:
           branch: ${{ github.ref }}
           github_token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Publish to npm
+      - name: Publish @lynx-js/skill-lynx-trace-analysis to npm
         run: |
           if [ "${{ github.event.inputs.release_type }}" = "patch" ]; then
-            pnpm changeset:publish
+            pnpm --filter @lynx-js/skill-lynx-trace-analysis publish --access public --no-git-checks
           else
-            pnpm changeset:alpha
+            pnpm changeset version --snapshot alpha
+            pnpm --filter @lynx-js/skill-lynx-trace-analysis publish --access public --no-git-checks --tag alpha
           fi

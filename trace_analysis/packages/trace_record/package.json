@@ -2,6 +2,7 @@
   "name": "@lynx-js/trace-record",
   "version": "0.0.1",
   "private": true,
+  "deprecated": "This package is deprecated and no longer maintained. Use the lynx-devtool trace reference instead.",
   "description": "Lynx trace record library and CLI tool",
   "keywords": [
     "lynx",
