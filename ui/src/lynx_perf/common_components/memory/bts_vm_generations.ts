@@ -36,6 +36,7 @@ export interface BtsVmLifecycleEvent {
     | typeof VM_GC;
   ptr?: string;
   groupId?: string;
+  monitoringGroupLabel?: string;
   instanceId?: number;
   slot?: number;
   desc?: string;
@@ -53,6 +54,8 @@ export interface BtsVmUse {
 
 export interface BtsVmInstance {
   name: string;
+  // Display only. Names and generations are keyed by the original group ID.
+  monitoringGroupLabel?: string;
   generation: number;
   shared: boolean;
   ptrs: string[];
@@ -163,6 +166,9 @@ export function buildBtsVmInstances(
     if (instance.desc === '' && event.desc !== undefined) {
       instance.desc = event.desc;
     }
+    if (event.monitoringGroupLabel) {
+      instance.monitoringGroupLabel ??= event.monitoringGroupLabel;
+    }
 
     const currentUse = instance.uses.find(
       (use) => use.instanceId === event.instanceId,
@@ -265,6 +271,8 @@ export async function loadBtsVmInstances(
           AND arg.flat_key IN ('group_id', 'debug.group_id')
         LIMIT 1
       ) AS groupId,
+      EXTRACT_ARG(slice.arg_set_id, 'debug.monitoring_group_label')
+        AS monitoringGroupLabel,
       CAST((
         SELECT arg.display_value
         FROM args arg
@@ -314,6 +322,7 @@ export async function loadBtsVmInstances(
       name: STR,
       ptr: STR_NULL,
       groupId: STR_NULL,
+      monitoringGroupLabel: STR_NULL,
       instanceId: NUM_NULL,
       slot: NUM_NULL,
       desc: STR_NULL,
@@ -336,6 +345,7 @@ export async function loadBtsVmInstances(
       eventName,
       ptr: it.ptr ?? undefined,
       groupId: it.groupId ?? undefined,
+      monitoringGroupLabel: it.monitoringGroupLabel ?? undefined,
       instanceId: it.instanceId ?? undefined,
       slot: it.slot ?? undefined,
       desc: it.desc ?? undefined,

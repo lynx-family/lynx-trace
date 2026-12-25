@@ -115,6 +115,18 @@ export function memoryPageBtsVmType(page: MemoryPageInfo): string | undefined {
   return page.btsVm === undefined ? undefined : vmType(page.btsVm.desc);
 }
 
+export function formatBtsVmTrackHeader(vm: BtsVmInstance): {
+  title: string;
+  subtitle: string;
+} {
+  const type = vmType(vm.desc)?.trim() || 'unknown';
+  const label = vm.monitoringGroupLabel?.trim();
+  return {
+    title: `bts_vm: ${vm.name}(generation ${vm.generation})`,
+    subtitle: label ? `type: ${type}, label: ${label}` : `type: ${type}`,
+  };
+}
+
 async function queryMemoryPageInfos(
   engine: Engine,
 ): Promise<ReadonlyMap<number, MemoryPageInfo>> {

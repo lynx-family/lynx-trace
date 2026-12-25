@@ -7271,7 +7271,7 @@ function retentionPathHtml(finding, analysis, result, files) {
     };
     const originHtml = (origins, gaps) => !origins?.length && !gaps
         ? ''
-        : `<section class="reference-origin">${retentionSectionHeading(localized({ zh: '这条引用在哪里建立', en: 'Where this reference was established' }))}` +
+        : `<details class="reference-origin" open><summary>${retentionSectionHeading(localized({ zh: '这条引用在哪里建立', en: 'Where this reference was established' }))}</summary>` +
             Object.keys(roles)
                 .map((role) => {
                 const items = (origins ?? []).filter((a) => a.role === role);
@@ -7296,7 +7296,7 @@ function retentionPathHtml(finding, analysis, result, files) {
                     '</div>');
             })
                 .join('') +
-            '</section>';
+            '</details>';
     const stepsHtml = (steps) => `<ol>${steps
         .map((step) => `<li><p>${residualText(step.text, analysis)}</p>
       ${link(step.nodes[0])} → ${link(step.nodes[step.nodes.length - 1])}
@@ -7310,11 +7310,11 @@ function retentionPathHtml(finding, analysis, result, files) {
         return `<details class="retention-branch"><summary>${localized({ zh: '下游分支', en: 'Downstream branch' })}：${labels.map((n) => escapeHtml(nodeLabel(n))).join(' → ')}</summary>${originHtml(b.origins)}${stepsHtml(b.steps)}</details>`;
     });
     return ((proof.rootContext
-        ? `<section class="retention-root-context">${retentionSectionHeading(localized({ zh: '入口对象为何仍然存活', en: 'Why the entry stays alive' }))}<p>${localized({ zh: '以下是一条从 GC root 到入口的实测强路径；这条路径上的对象不一定都是必经点。', en: 'One measured strong path from the GC root to the entry. Other paths may also reach it.' })}</p>${stepsHtml(proof.rootContext)}</section>`
+        ? `<details class="retention-root-context" open><summary>${retentionSectionHeading(localized({ zh: '入口对象为何仍然存活', en: 'Why the entry stays alive' }))}</summary><p>${localized({ zh: '以下是一条从 GC root 到入口的实测强路径；这条路径上的对象不一定都是必经点。', en: 'One measured strong path from the GC root to the entry. Other paths may also reach it.' })}</p>${stepsHtml(proof.rootContext)}</details>`
         : '') +
         originHtml(proof.origins, proof.originGaps) +
-        `<section class="retention-proof">${retentionSectionHeading(localized({ zh: '这条强引用如何保活对象', en: 'How the object stays reachable' }))}
-    · ${snapshotLink(snapshot, result, `slice ${snapshot.sliceId}`)}${stepsHtml(proof.steps)}${branches.join('')}</section>`);
+        `<details class="retention-proof" open><summary>${retentionSectionHeading(localized({ zh: '这条强引用如何保活对象', en: 'How the object stays reachable' }))}</summary>
+    ${snapshotLink(snapshot, result, `slice ${snapshot.sliceId}`)}${stepsHtml(proof.steps)}${branches.join('')}</details>`);
 }
 function findingConclusion(finding, analysis, result) {
     const anchors = finding.representativeObjects ?? [];
@@ -7391,7 +7391,7 @@ function allocationBreakdown(finding, result) {
         const value = `"${preview.text}${preview.truncated ? '...' : ''}"`;
         return `<div class="allocation-string">${escapeHtml(value)}</div>`;
     };
-    return `<div class="cache-breakdown">${retentionSectionHeading(localized({ zh: '残留来源分解', en: 'Residual retention breakdown' }))}
+    return `<details class="cache-breakdown" open><summary>${retentionSectionHeading(localized({ zh: '残留来源分解', en: 'Residual retention breakdown' }))}</summary>
     <div class="residual-table-wrap"><table><thead><tr>${[
         { zh: '来源（共同持有已去重）', en: 'Owners (shared allocations counted once)' },
         { zh: '浅层大小 / 对象数', en: 'Shallow size / count' },
@@ -7424,7 +7424,7 @@ function allocationBreakdown(finding, result) {
         .join('<br>') || '—'}</td></tr>`)
         .join('')}</tbody>
       <tfoot><tr><th>${localized({ zh: '合计', en: 'Total' })}</th><th>${data.bytes} B / ${data.nodeIds.length}</th><td colspan="2"></td></tr></tfoot></table></div>
-    <p class="hint">${localized({ zh: '每个分配的 self_size 只计一次。标签按来源名称规则判定，多个持有者需全部命中非泄漏名单才标为非泄漏。归属大小不等于断开引用后的可回收量。', en: 'Count each allocation self_size once. Source-name rules determine badges; all holders must be on the non-leak list for a Non-leak badge. Attributed bytes are not the amount reclaimable after removing references.' })}</p></div>`;
+    <p class="hint">${localized({ zh: '每个分配的 self_size 只计一次。标签按来源名称规则判定，多个持有者需全部命中非泄漏名单才标为非泄漏。归属大小不等于断开引用后的可回收量。', en: 'Count each allocation self_size once. Source-name rules determine badges; all holders must be on the non-leak list for a Non-leak badge. Attributed bytes are not the amount reclaimable after removing references.' })}</p></details>`;
 }
 function solePageTeardownNote(analysis, result) {
     if (analysis.snapshotIds.length)
@@ -9419,6 +9419,7 @@ function generateMemoryAnalysisReport(result, outputPath, snapshots, contentRead
     .analysis-item { margin:16px 0; border:1px solid var(--line); border-radius:9px; padding:14px; }
     .analysis-item strong, .analysis-item .retention-section-title { font-size:20px; }
     .retention-section-title { display:inline; margin:0; }
+    .analysis-item summary { cursor:pointer; }
     .analysis-item p { margin:4px 0; color:var(--muted); }
     .analysis-item.analysis-issue { border-color:#f2a69e; border-left:5px solid var(--danger); background:#fff8f6; }
     .issue-row td { background:#fff7ed; }
@@ -11887,7 +11888,7 @@ function cutSection(data, location, nodeLabel, localize, { plain = false, sectio
     const id = sectionId
         ? ` id="${sectionId.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}"`
         : '';
-    return `<section class="representative-cuts"${id}>${heading(title)}<p>${location} · ${scope}</p><div class="report-table-wrap"><table><thead><tr>${headers.map((h) => `<th scope="col">${h}</th>`).join('')}</tr></thead><tbody>${rows.map(([label, count, bytes]) => `<tr><th scope="row">${label}</th><td>${count}</td><td>${bytes}</td></tr>`).join('')}</tbody></table></div><div class="cut-advice"><b>${adviceTitle}</b>${advice.map((line) => `<p>${line}</p>`).join('')}</div><p>${guide}</p></section>`;
+    return `<details class="representative-cuts"${id} open><summary>${heading(title)}</summary><p>${location} · ${scope}</p><div class="report-table-wrap"><table><thead><tr>${headers.map((h) => `<th scope="col">${h}</th>`).join('')}</tr></thead><tbody>${rows.map(([label, count, bytes]) => `<tr><th scope="row">${label}</th><td>${count}</td><td>${bytes}</td></tr>`).join('')}</tbody></table></div><div class="cut-advice"><b>${adviceTitle}</b>${advice.map((line) => `<p>${line}</p>`).join('')}</div><p>${guide}</p></details>`;
 }
 const cutStyles = `.representative-cuts{margin:16px 0;overflow-wrap:anywhere}.representative-cuts .report-table-wrap{overflow-x:auto}.representative-cuts table{width:100%;border-collapse:collapse}.representative-cuts tbody th{font-weight:normal;text-align:start}.representative-cuts tr>:not(:first-child){text-align:end;font-variant-numeric:tabular-nums}.representative-cuts td{white-space:nowrap}`;
 module.exports = { cutScenarios, checkRepresentativeCuts, cutSection, cutStyles };

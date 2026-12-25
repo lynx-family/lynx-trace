@@ -212,7 +212,7 @@ function cutSection(
   const id = sectionId
     ? ` id="${sectionId.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}"`
     : '';
-  return `<section class="representative-cuts"${id}>${heading(title)}<p>${location} · ${scope}</p><div class="report-table-wrap"><table><thead><tr>${headers.map((h) => `<th scope="col">${h}</th>`).join('')}</tr></thead><tbody>${rows.map(([label, count, bytes]) => `<tr><th scope="row">${label}</th><td>${count}</td><td>${bytes}</td></tr>`).join('')}</tbody></table></div><div class="cut-advice"><b>${adviceTitle}</b>${advice.map((line) => `<p>${line}</p>`).join('')}</div><p>${guide}</p></section>`;
+  return `<details class="representative-cuts"${id} open><summary>${heading(title)}</summary><p>${location} · ${scope}</p><div class="report-table-wrap"><table><thead><tr>${headers.map((h) => `<th scope="col">${h}</th>`).join('')}</tr></thead><tbody>${rows.map(([label, count, bytes]) => `<tr><th scope="row">${label}</th><td>${count}</td><td>${bytes}</td></tr>`).join('')}</tbody></table></div><div class="cut-advice"><b>${adviceTitle}</b>${advice.map((line) => `<p>${line}</p>`).join('')}</div><p>${guide}</p></details>`;
 }
 const cutStyles = `.representative-cuts{margin:16px 0;overflow-wrap:anywhere}.representative-cuts .report-table-wrap{overflow-x:auto}.representative-cuts table{width:100%;border-collapse:collapse}.representative-cuts tbody th{font-weight:normal;text-align:start}.representative-cuts tr>:not(:first-child){text-align:end;font-variant-numeric:tabular-nums}.representative-cuts td{white-space:nowrap}`;
 module.exports = { cutScenarios, checkRepresentativeCuts, cutSection, cutStyles };
