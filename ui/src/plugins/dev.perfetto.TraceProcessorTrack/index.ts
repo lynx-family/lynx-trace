@@ -64,9 +64,11 @@ import {
 } from '../../trace_processor/sql_utils';
 import {ThreadSliceDetailsPanel} from '../../components/details/thread_slice_details_tab';
 import {CallstackDetailsSection} from './callstack_details_section';
-import {formatBtsVmInstanceName} from '../../lynx_perf/common_components/memory/bts_vm_generations';
 import {loadBtsVmMemoryTrackAssignments} from '../../lynx_perf/common_components/memory/bts_vm_memory_tracks';
-import {loadMemoryPagesByTrack} from '../../lynx_perf/common_components/memory/memory_page_details';
+import {
+  formatBtsVmTrackHeader,
+  loadMemoryPagesByTrack,
+} from '../../lynx_perf/common_components/memory/memory_page_details';
 import {
   COUNTER_TRACK_DISPLAY_NAME_TAG,
   COUNTER_TRACK_NAME_TAG,
@@ -218,10 +220,8 @@ export default class TraceProcessorTrackPlugin implements PerfettoPlugin {
       });
       const uri = `/counter_${trackId}`;
       const btsVm = btsVmsByTrackId.get(trackId);
-      const displayName =
-        btsVm === undefined
-          ? trackName
-          : `bts_vm: ${formatBtsVmInstanceName(btsVm.name, btsVm.generation)}`;
+      const vmHeader = btsVm && formatBtsVmTrackHeader(btsVm);
+      const displayName = vmHeader?.title ?? trackName;
 
       const maybeDescriptionRenderer = schema.description?.({
         name: trackName ?? undefined,
@@ -257,10 +257,10 @@ export default class TraceProcessorTrackPlugin implements PerfettoPlugin {
           vmGcTimestamps: btsVm?.gcTimestamps,
         }),
       });
-      const pageId =
+      const subtitle =
         name && /^memory_\d+$/.test(name)
           ? (await loadMemoryPagesByTrack(ctx.engine)).get(trackId)?.pageId
-          : undefined;
+          : vmHeader?.subtitle;
       this.addTrack(
         ctx,
         topLevelGroup,
@@ -270,8 +270,8 @@ export default class TraceProcessorTrackPlugin implements PerfettoPlugin {
         new TrackNode({
           uri,
           name: displayName,
-          subtitle: pageId ?? undefined,
-          subtitleMuted: Boolean(pageId),
+          subtitle: subtitle ?? undefined,
+          subtitleMuted: Boolean(subtitle),
           sortOrder: utid !== undefined || upid !== undefined ? 30 : 0,
           chips: removeFalsyValues([
             isKernelThread === 0 && isMainThread === 1 && 'main thread',

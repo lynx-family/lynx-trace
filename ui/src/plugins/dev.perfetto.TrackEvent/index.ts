@@ -49,9 +49,11 @@ import {
   SLICE_TRACK_SUMMARY_KIND,
   GroupSummaryTrack,
 } from '../dev.perfetto.ProcessSummary/group_summary_track';
-import {formatBtsVmInstanceName} from '../../lynx_perf/common_components/memory/bts_vm_generations';
 import {loadBtsVmMemoryTrackAssignments} from '../../lynx_perf/common_components/memory/bts_vm_memory_tracks';
-import {loadMemoryPagesByTrack} from '../../lynx_perf/common_components/memory/memory_page_details';
+import {
+  formatBtsVmTrackHeader,
+  loadMemoryPagesByTrack,
+} from '../../lynx_perf/common_components/memory/memory_page_details';
 import {
   COUNTER_TRACK_DISPLAY_NAME_TAG,
   COUNTER_TRACK_NAME_TAG,
@@ -226,10 +228,8 @@ export default class TrackEventPlugin implements PerfettoPlugin {
         isCounter && trackIds.length === 1
           ? btsVmsByTrackId.get(trackIds[0])
           : undefined;
-      const displayName =
-        btsVm === undefined
-          ? trackName
-          : `bts_vm: ${formatBtsVmInstanceName(btsVm.name, btsVm.generation)}`;
+      const vmHeader = btsVm && formatBtsVmTrackHeader(btsVm);
+      const displayName = vmHeader?.title ?? trackName;
       const uri = `/track_event_${trackIds[0]}`;
       if (hasData && isCounter) {
         // Don't show any builtin counter.
@@ -330,14 +330,14 @@ export default class TrackEventPlugin implements PerfettoPlugin {
         utid ?? undefined,
         hasChildren,
       );
-      const pageId =
+      const subtitle =
         isCounter && hasData && name && /^memory_\d+$/.test(name)
           ? (await loadMemoryPagesByTrack(ctx.engine)).get(trackIds[0])?.pageId
-          : undefined;
+          : vmHeader?.subtitle;
       const node = new TrackNode({
         name: displayName,
-        subtitle: pageId ?? undefined,
-        subtitleMuted: Boolean(pageId),
+        subtitle: subtitle ?? undefined,
+        subtitleMuted: Boolean(subtitle),
         sortOrder: orderId,
         isSummary: hasData === 0,
         uri,
